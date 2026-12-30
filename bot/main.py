@@ -944,6 +944,14 @@ def score_candidate(
                 score -= 90
                 unwanted_hit = True
 
+    # Catch abbreviated instrumental/drumless tags like 'MY ONLY VICE inst' without matching 'instant'/'instead'
+    if re.search(r"\b(?:inst|instr|drumless)\b", combined):
+        if re.search(r"\b(?:inst|instr|instrumental|drumless)\b", q_low):
+            score += 65
+        else:
+            score -= 90
+            unwanted_hit = True
+
     dur_ok = True
     dur_matched_ref = False
     if duration:
@@ -1710,7 +1718,6 @@ async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> di
         )
         args = [
             "-4",
-            "--no-warnings",
             "--no-playlist",
             "--no-progress",
             "--socket-timeout", "18",
@@ -1780,8 +1787,12 @@ async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> di
                 "source": "YouTube" if is_youtube else "SoundCloud",
             }
 
-        clean_err = re.sub(r"\x1b\[[0-9;]*m", "", err or out).strip().splitlines()
-        last_err = clean_err[-1][:260] if clean_err else f"exit code {rc}"
+        clean_lines = [ln.strip() for ln in re.sub(r"\x1b\[[0-9;]*m", "", err or out).splitlines() if ln.strip()]
+        warn_lines = [ln for ln in clean_lines if ln.startswith("WARNING:")]
+        err_lines = [ln for ln in clean_lines if ln.startswith("ERROR:")]
+        last_err = (err_lines[-1] if err_lines else (clean_lines[-1] if clean_lines else f"exit code {rc}"))[:260]
+        if warn_lines:
+            tlog("WARN", f"yt-dlp diagnostic: {warn_lines[-1][:240]}")
         err_low = last_err.lower()
         # Fail fast if cookies/IP were bot-checked — retrying another client wastes 40s for nothing
         if "sign in to confirm" in err_low or "not a bot" in err_low:
@@ -1986,10 +1997,23 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
                         ):
                             break
 
-            # Step 4: Last-resort fallback ONLY if YouTube also failed (Audius 3s -> best open SoundCloud)
+            # Step 4: Last-resort fallback ONLY if YouTube also failed (Audius 3s -> verified close SoundCloud)
             if not dl_result:
                 aud_cands = await search_audius_candidates(search_q, ref_artist, ref_title, ref_duration, limit=4)
-                fallbacks = sorted(aud_cands + non_strict_sc, key=lambda x: (x["_strict"], x["_score"]), reverse=True)
+                raw_fallbacks = sorted(
+                    aud_cands + non_strict_sc, key=lambda x: (x["_strict"], x["_score"]), reverse=True
+                )
+                fallbacks = [
+                    c for c in raw_fallbacks
+                    if c.get("_score", -999) >= 45
+                    and (not ref_duration or not c.get("duration") or abs(int(c["duration"]) - int(ref_duration)) <= 35)
+                ]
+                if raw_fallbacks and not fallbacks:
+                    tlog(
+                        "WARN",
+                        f"Skipped {len(raw_fallbacks)} low-quality/wrong-duration fallback(s) "
+                        f"(best score={raw_fallbacks[0].get('_score')}, dur={raw_fallbacks[0].get('duration_str')} vs ref={ref_duration or '?'}s)",
+                    )
                 for cand in fallbacks[:2]:
                     src = cand["source"]
                     tlog(
@@ -2131,11 +2155,91 @@ CORS_HEADERS = {
 }
 
 
+TG_FULLSCREEN_SNIPPET = """
+<style id="tg-fs-style">
+body.tg-fullscreen {
+  padding-top: calc(var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)) !important;
+  padding-bottom: var(--tg-safe-area-inset-bottom, 0px) !important;
+  box-sizing: border-box;
+}
+</style>
+<script id="tg-fs-script">
+(function () {
+  if (window.__tgFullscreenInit) return;
+  window.__tgFullscreenInit = true;
+  function initTelegramFullscreen() {
+    var tg = window.Telegram && window.Telegram.WebApp;
+    if (!tg) return;
+    try { tg.ready(); } catch (e) {}
+    try { tg.expand(); } catch (e) {}
+    try {
+      if (typeof tg.disableVerticalSwipes === "function") tg.disableVerticalSwipes();
+    } catch (e) {}
+    function syncSafeArea() {
+      try {
+        var isFs = !!tg.isFullscreen;
+        if (document.body) document.body.classList.toggle("tg-fullscreen", isFs);
+        var root = document.documentElement;
+        if (tg.safeAreaInset && typeof tg.safeAreaInset.top === "number") {
+          root.style.setProperty("--tg-safe-area-inset-top", tg.safeAreaInset.top + "px");
+          root.style.setProperty("--tg-safe-area-inset-bottom", (tg.safeAreaInset.bottom || 0) + "px");
+        }
+        if (tg.contentSafeAreaInset && typeof tg.contentSafeAreaInset.top === "number") {
+          root.style.setProperty("--tg-content-safe-area-inset-top", tg.contentSafeAreaInset.top + "px");
+        }
+      } catch (e) {}
+    }
+    function enterFullscreen() {
+      try {
+        if (typeof tg.requestFullscreen === "function" && !tg.isFullscreen) {
+          tg.requestFullscreen();
+        }
+      } catch (e) {}
+      syncSafeArea();
+    }
+    enterFullscreen();
+    setTimeout(enterFullscreen, 150);
+    if (typeof tg.onEvent === "function") {
+      try {
+        tg.onEvent("fullscreenChanged", syncSafeArea);
+        tg.onEvent("safeAreaChanged", syncSafeArea);
+        tg.onEvent("contentSafeAreaChanged", syncSafeArea);
+        tg.onEvent("activated", enterFullscreen);
+      } catch (e) {}
+    }
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initTelegramFullscreen);
+  } else {
+    initTelegramFullscreen();
+  }
+})();
+</script>
+"""
+
+
+def inject_telegram_fullscreen(html: str) -> str:
+    """Injects Telegram Mini App fullscreen + safe-area handling into index.html without modifying the file on disk."""
+    snippet = TG_FULLSCREEN_SNIPPET
+    if "telegram-web-app.js" not in html:
+        snippet = '<script src="https://telegram.org/js/telegram-web-app.js"></script>\n' + snippet
+    if re.search(r"</body>", html, flags=re.IGNORECASE):
+        return re.sub(r"</body>", lambda _: snippet + "\n</body>", html, count=1, flags=re.IGNORECASE)
+    return html + snippet
+
+
 async def serve_webapp_html(request: web.Request):
     tlog("API", f"GET / (serving index.html to IP: {request.remote})")
     html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
     if os.path.exists(html_path):
-        return web.FileResponse(html_path)
+        with open(html_path, "r", encoding="utf-8", errors="replace") as f:
+            html = inject_telegram_fullscreen(f.read())
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
     tlog("WARN", "Requested index.html, but the file was not found in the bot directory!")
     return web.Response(text="index.html not found in the bot directory.", status=404)
 

@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONUTF8=1 \
     MALLOC_ARENA_MAX=2 \
-    NODE_OPTIONS="--max-old-space-size=160"
+    NODE_OPTIONS="--max-old-space-size=300"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg ca-certificates curl gnupg \
