@@ -39,7 +39,7 @@ if os.name == "nt":
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
 # 👇 2. YOUR NETLIFY / RENDER MINI APP URL:
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://music-bot-0miw.onrender.com")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://tg-music-bot-yt.onrender.com/")
 
 # 👇 3. NUMBER OF SONGS PER PAGE IN CHAT SEARCH:
 ITEMS_PER_PAGE = 5
