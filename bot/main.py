@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from urllib.parse import quote
 
@@ -412,8 +413,21 @@ def init_file_cache():
         )
 
 
+def normalize_accents(text: str) -> str:
+    """Strips Latin diacritics (Sofía -> sofia, Beyoncé -> beyonce) while keeping Cyrillic (ї, й, є, ґ, ё) intact."""
+    out: list[str] = []
+    for ch in (text or ""):
+        o = ord(ch)
+        if o < 128 or (0x0400 <= o <= 0x04FF):
+            out.append(ch)
+        else:
+            decomp = unicodedata.normalize("NFKD", ch)
+            out.append("".join(c for c in decomp if unicodedata.category(c) != "Mn"))
+    return "".join(out).lower()
+
+
 def make_track_cache_key(artist: str, title: str) -> str | None:
-    norm = re.sub(r"[^a-z0-9а-яёіїєґ]+", " ", f"{artist} {title}".lower()).strip()
+    norm = re.sub(r"[^a-z0-9а-яёіїєґ]+", " ", normalize_accents(f"{artist} {title}")).strip()
     return f"track:{norm}" if len(norm) >= 4 else None
 
 
@@ -538,44 +552,117 @@ def extract_artist_and_title(info: dict, fallback_query: str = "") -> tuple[str,
 
 
 def tokenize(text: str) -> set[str]:
-    stop = {"the", "feat", "ft", "official", "audio", "video", "lyrics", "music", "topic", "prod", "by", "and"}
-    words = re.findall(r"[a-z0-9а-яёіїєґ]{2,}", (text or "").lower())
-    return {w for w in words if w not in stop}
+    stop = {"the", "feat", "ft", "featuring", "official", "audio", "video", "lyrics", "music", "topic", "prod", "by", "and"}
+    norm = normalize_accents(text)
+    words = re.findall(r"[a-z0-9а-яёіїєґ]{2,}", norm)
+    tokens = {w for w in words if w not in stop}
+    if not tokens:
+        tokens = set(re.findall(r"[a-z0-9а-яёіїєґ]+", norm))
+    return tokens
+
+
+_CYR_TO_LAT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ye", "ё": "e",
+    "ж": "zh", "з": "z", "и": "y", "і": "i", "ї": "yi", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh",
+    "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+def cyrillic_to_latin(text: str) -> str:
+    return normalize_accents(text).translate(_CYR_TO_LAT)
 
 
 def token_match_ratio(need_tokens: set[str], cand_text: str) -> float:
-    """Computes token overlap, also handling glued words like 'earlsweatshirt' vs 'Earl Sweatshirt'."""
+    """Computes token overlap, handling Latin accents, Cyrillic->Latin transliteration, and glued words."""
     if not need_tokens:
         return 1.0
     cand_tokens = tokenize(cand_text)
-    cand_compact = re.sub(r"[^a-z0-9а-яёіїєґ]+", "", (cand_text or "").lower())
+    cand_compact = re.sub(r"[^a-z0-9а-яёіїєґ]+", "", normalize_accents(cand_text))
+    cand_lat = cyrillic_to_latin(cand_text)
+    cand_tokens_lat = set(re.findall(r"[a-z0-9]{2,}", cand_lat))
+    cand_compact_lat = re.sub(r"[^a-z0-9]+", "", cand_lat)
     hits = 0
     for tok in need_tokens:
         if tok in cand_tokens or (len(tok) >= 4 and tok in cand_compact):
             hits += 1
+        else:
+            lat_tok = tok.translate(_CYR_TO_LAT)
+            if lat_tok and (lat_tok in cand_tokens_lat or (len(lat_tok) >= 4 and lat_tok in cand_compact_lat)):
+                hits += 1
     return hits / len(need_tokens)
 
 
 # =====================================================================
-# 🎨 ITUNES OFFICIAL METADATA & COVER ART + MUTAGEN TAGGING
+# 🎨 OFFICIAL STUDIO METADATA (ITUNES + DEEZER) & MUTAGEN TAGGING
 # =====================================================================
-ITUNES_BAD_WORDS = ("cover", "tribute", "karaoke", "instrumental", "made famous", "lullaby", "remix", "piano version")
+ITUNES_BAD_WORDS = (
+    "cover",
+    "tribute",
+    "karaoke",
+    "instrumental",
+    "made famous",
+    "lullaby",
+    "remix",
+    "piano version",
+    "sped up",
+    "speed up",
+    "8-bit",
+    "16-bit",
+    "emulation",
+    "live in ",
+    "live at ",
+    "live from ",
+    "(live",
+    "originally performed",
+)
+
+
+def _match_official_item(
+    cand_artist: str,
+    cand_title: str,
+    cand_album: str,
+    q_low: str,
+    want_artist_tokens: set[str],
+    distinct_title_tokens: set[str],
+    query_tokens: set[str],
+) -> int | None:
+    """Validates a catalog item against requested artist & title; returns score or None."""
+    combined = normalize_accents(f"{cand_artist} {cand_title} {cand_album}")
+    if any(w in combined and w not in q_low for w in ITUNES_BAD_WORDS):
+        return None
+
+    if want_artist_tokens:
+        a_ratio = token_match_ratio(want_artist_tokens, cand_artist)
+        if a_ratio < 0.65:
+            return None
+    elif query_tokens:
+        if token_match_ratio(query_tokens, f"{cand_artist} {cand_title}") < 0.75:
+            return None
+        a_ratio = 0.8
+    else:
+        a_ratio = 0.5
+
+    t_ratio = token_match_ratio(distinct_title_tokens, cand_title) if distinct_title_tokens else 0.5
+    if t_ratio < 0.65:
+        return None
+
+    return int(a_ratio * 50 + t_ratio * 50)
 
 
 async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
     """Fetches verified official studio metadata (Artist, Title, Album, Duration, 300x300 Cover) from iTunes."""
     search_term = f"{artist} {title}".strip() if artist != "Unknown Artist" else (fallback_query or title)
-    url = f"https://itunes.apple.com/search?term={quote(search_term)}&entity=song&limit=8"
-    q_low = f"{artist} {title} {fallback_query}".lower()
+    url = f"https://itunes.apple.com/search?term={quote(search_term)}&entity=song&limit=10"
+    q_low = normalize_accents(f"{artist} {title} {fallback_query}")
     want_artist_tokens = tokenize(artist) if artist and artist != "Unknown Artist" else set()
     want_title_tokens = tokenize(title) if title and title != "Unknown Track" else tokenize(fallback_query)
-    # Distinctive title words not already in artist name (e.g. 'jeep' in 'Lil Peep - Lil Jeep')
     distinct_title_tokens = (want_title_tokens - want_artist_tokens) or want_title_tokens
     query_tokens = tokenize(fallback_query)
 
     try:
         assert bot.session is not None
-        timeout = aiohttp.ClientTimeout(total=4)
+        timeout = aiohttp.ClientTimeout(total=3.5)
         async with bot.session.get(url, timeout=timeout) as resp:
             if resp.status == 200:
                 data = await resp.json(content_type=None)
@@ -586,30 +673,10 @@ async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "
                     it_artist = (item.get("artistName") or "").strip()
                     it_title = (item.get("trackName") or "").strip()
                     it_album = (item.get("collectionName") or "").strip()
-                    combined = f"{it_artist} {it_title} {it_album}".lower()
-
-                    if any(w in combined and w not in q_low for w in ITUNES_BAD_WORDS):
-                        continue
-
-                    # Require real artist match (prevents 'BB Trickz - Lil Peep' from matching 'Lil Peep - Lil Jeep'!)
-                    if want_artist_tokens:
-                        a_ratio = token_match_ratio(want_artist_tokens, it_artist)
-                        if a_ratio < 0.65:
-                            continue
-                    elif query_tokens:
-                        if token_match_ratio(query_tokens, f"{it_artist} {it_title}") < 0.75:
-                            continue
-                        a_ratio = 0.8
-                    else:
-                        a_ratio = 0.5
-
-                    # Require distinctive title words to actually appear in iTunes trackName
-                    t_ratio = token_match_ratio(distinct_title_tokens, it_title) if distinct_title_tokens else 0.5
-                    if t_ratio < 0.65:
-                        continue
-
-                    sc = int(a_ratio * 50 + t_ratio * 50)
-                    if sc > best_score:
+                    sc = _match_official_item(
+                        it_artist, it_title, it_album, q_low, want_artist_tokens, distinct_title_tokens, query_tokens
+                    )
+                    if sc is not None and sc > best_score:
                         best_score = sc
                         best_item = item
 
@@ -619,6 +686,8 @@ async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "
                     dur_ms = best_item.get("trackTimeMillis")
                     return {
                         "found": True,
+                        "score": best_score,
+                        "source": "iTunes",
                         "artist": best_item.get("artistName") or artist,
                         "title": best_item.get("trackName") or title,
                         "album": best_item.get("collectionName") or "",
@@ -628,7 +697,73 @@ async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "
     except Exception as e:
         tlog("WARN", f"iTunes API lookup failed: {type(e).__name__}: {e}")
 
-    return {"found": False, "artist": artist, "title": title, "album": "", "duration": None, "cover_url": ""}
+    return {"found": False, "score": 0, "source": "", "artist": artist, "title": title, "album": "", "duration": None, "cover_url": ""}
+
+
+async def fetch_deezer_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
+    """Fetches verified official studio metadata (Artist, Title, Album, Duration, 250x250 Cover) from Deezer."""
+    search_term = f"{artist} {title}".strip() if artist != "Unknown Artist" else (fallback_query or title)
+    url = f"https://api.deezer.com/search?q={quote(search_term)}&limit=10"
+    q_low = normalize_accents(f"{artist} {title} {fallback_query}")
+    want_artist_tokens = tokenize(artist) if artist and artist != "Unknown Artist" else set()
+    want_title_tokens = tokenize(title) if title and title != "Unknown Track" else tokenize(fallback_query)
+    distinct_title_tokens = (want_title_tokens - want_artist_tokens) or want_title_tokens
+    query_tokens = tokenize(fallback_query)
+
+    try:
+        assert bot.session is not None
+        timeout = aiohttp.ClientTimeout(total=3.5)
+        async with bot.session.get(url, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = await resp.json(content_type=None)
+                results = data.get("data") or []
+                best_item = None
+                best_score = -999
+                for item in results:
+                    dz_artist = ((item.get("artist") or {}).get("name") or "").strip()
+                    dz_title = (item.get("title") or "").strip()
+                    dz_album = ((item.get("album") or {}).get("title") or "").strip()
+                    sc = _match_official_item(
+                        dz_artist, dz_title, dz_album, q_low, want_artist_tokens, distinct_title_tokens, query_tokens
+                    )
+                    if sc is not None and sc > best_score:
+                        best_score = sc
+                        best_item = item
+
+                if best_item:
+                    alb = best_item.get("album") or {}
+                    cover_url = alb.get("cover_medium") or alb.get("cover_big") or alb.get("cover") or ""
+                    dur = best_item.get("duration")
+                    return {
+                        "found": True,
+                        "score": best_score,
+                        "source": "Deezer",
+                        "artist": (best_item.get("artist") or {}).get("name") or artist,
+                        "title": best_item.get("title") or title,
+                        "album": alb.get("title") or "",
+                        "duration": int(dur) if dur else None,
+                        "cover_url": cover_url,
+                    }
+    except Exception as e:
+        tlog("WARN", f"Deezer API lookup failed: {type(e).__name__}: {e}")
+
+    return {"found": False, "score": 0, "source": "", "artist": artist, "title": title, "album": "", "duration": None, "cover_url": ""}
+
+
+async def fetch_official_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
+    """Runs iTunes and Deezer in parallel (~0.2s) and returns the best verified studio match."""
+    it_meta, dz_meta = await asyncio.gather(
+        fetch_itunes_metadata(artist, title, fallback_query),
+        fetch_deezer_metadata(artist, title, fallback_query),
+    )
+    if it_meta["found"] and dz_meta["found"]:
+        # Prefer higher score; on tie prefer iTunes (300x300 cover + album tags)
+        return it_meta if it_meta["score"] >= dz_meta["score"] else dz_meta
+    if it_meta["found"]:
+        return it_meta
+    if dz_meta["found"]:
+        return dz_meta
+    return it_meta
 
 
 async def download_image_bytes(url: str) -> bytes | None:
@@ -714,15 +849,20 @@ UNWANTED_VERSION_KEYWORDS = (
     "slowed",
     "reverb",
     "sped up",
+    "sped-up",
     "speed up",
     "nightcore",
     "8d audio",
     "8d ",
     "remix",
+    "r3mix",
+    "remake",
+    "rework",
     "flip",
     "bootleg",
     "mashup",
     "cover",
+    "tribute",
     "karaoke",
     "instrumental",
     "bass boosted",
@@ -734,11 +874,19 @@ UNWANTED_VERSION_KEYWORDS = (
     "piano version",
     "guitar cover",
     "tiktok version",
+    "acoustic",
+    "unplugged",
     "concert",
     "live at",
     "live in ",
+    "live from ",
     "(live",
     "live performance",
+    " edit)",
+    " edit]",
+    "8-bit",
+    "16-bit",
+    "emulation",
     "акустика",
     "кавер",
     "ремикс",
@@ -747,6 +895,10 @@ UNWANTED_VERSION_KEYWORDS = (
     "мінус",
     "караоке",
 )
+
+
+def _strip_feat_clause(text: str) -> str:
+    return re.sub(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]", "", text or "", flags=re.IGNORECASE).strip()
 
 
 def score_candidate(
@@ -760,12 +912,12 @@ def score_candidate(
 ) -> tuple[int, bool]:
     """
     Scores a track candidate and determines if it qualifies as a STRICT STUDIO ORIGINAL.
-    Requires: zero remix/slowed words, distinctive title words matched in candidate title,
-    artist words matched, and exact duration match (±10s of iTunes / ±15s of YT).
+    Requires: zero remix/slowed/cover words, distinctive title words matched in candidate title,
+    artist words matched (accent-insensitive), and exact duration match (±10-16s of studio ref).
     """
-    q_low = (query or "").lower()
-    title_low = (title or "").lower()
-    channel_low = (channel or "").lower()
+    q_low = normalize_accents(query)
+    title_low = normalize_accents(title)
+    channel_low = normalize_accents(channel)
     combined = f"{title_low} {channel_low}"
 
     score = 0
@@ -779,11 +931,11 @@ def score_candidate(
         score += 25
     elif "official lyric" in title_low or "audio" in title_low:
         score += 18
-    if "vevo" in channel_low:
-        score += 30
+    if "vevo" in channel_low or "official" in channel_low:
+        score += 25
 
     for bad in UNWANTED_VERSION_KEYWORDS:
-        kw = bad.strip()
+        kw = bad.strip(" ()[]")
         user_wants = kw in q_low or (kw == "reverb" and "slowed" in q_low)
         if bad in combined:
             if user_wants:
@@ -824,10 +976,22 @@ def score_candidate(
     raw_title_tokens = tokenize(ref_title) if ref_title and ref_title != "Unknown Track" else tokenize(query)
     artist_tokens = tokenize(ref_artist) if ref_artist and ref_artist != "Unknown Artist" else set()
     distinct_title_tokens = (raw_title_tokens - artist_tokens) or raw_title_tokens
+    core_title_tokens = tokenize(_strip_feat_clause(ref_title)) if ref_title and ref_title != "Unknown Track" else set()
+    core_distinct = (core_title_tokens - artist_tokens) or core_title_tokens
     query_tokens = tokenize(query)
 
     title_ratio = token_match_ratio(distinct_title_tokens, title_low) if distinct_title_tokens else 0.0
-    artist_ratio = token_match_ratio(artist_tokens, combined) if artist_tokens else token_match_ratio(query_tokens, combined)
+    if core_distinct and core_distinct != distinct_title_tokens:
+        title_ratio = max(title_ratio, token_match_ratio(core_distinct, title_low))
+
+    if artist_tokens:
+        artist_ratio = token_match_ratio(artist_tokens, combined)
+        # Handle transliterated artist queries (e.g. query 'Океан Ельзи' vs Deezer 'Okean Elzy')
+        q_extra = query_tokens - distinct_title_tokens - core_distinct
+        if q_extra and artist_ratio < 0.55:
+            artist_ratio = max(artist_ratio, token_match_ratio(q_extra, combined))
+    else:
+        artist_ratio = token_match_ratio(query_tokens, combined)
 
     score += int(title_ratio * 50)
     score += int(artist_ratio * 40)
@@ -1039,10 +1203,47 @@ async def get_sc_client_id(force_refresh: bool = False) -> str | None:
     return SC_CLIENT_CACHE["id"]
 
 
+def get_playable_sc_transcodings(transcodings: list[dict]) -> list[dict]:
+    """
+    Filters out SoundCloud Go+ previews (snipped=True) and FairPlay/DRM encrypted streams
+    (cbc-encrypted-hls, ctr-encrypted-hls, skd://), returning open streams sorted by speed/quality.
+    """
+    playable: list[dict] = []
+    for t in transcodings or []:
+        if not isinstance(t, dict) or t.get("snipped"):
+            continue
+        fmt = t.get("format") or {}
+        proto = str(fmt.get("protocol") or "").lower()
+        url = str(t.get("url") or "").lower()
+        if not url or "encrypted" in proto or "encrypted" in url:
+            continue
+        if proto not in ("progressive", "hls"):
+            continue
+        playable.append(t)
+
+    def _rank(t: dict) -> int:
+        fmt = t.get("format") or {}
+        proto = str(fmt.get("protocol") or "").lower()
+        mime = str(fmt.get("mime_type") or "").lower()
+        preset = str(t.get("preset") or "").lower()
+        if proto == "progressive":
+            return 0
+        if "mp4" in mime and "160" in preset:
+            return 1
+        if "mp4" in mime:
+            return 2
+        if "mpeg" in mime and "mpegurl" not in mime:
+            return 3
+        return 4
+
+    playable.sort(key=_rank)
+    return playable
+
+
 async def search_soundcloud_candidates(
-    query: str, ref_artist: str, ref_title: str, ref_duration: int | None, limit: int = 8
+    query: str, ref_artist: str, ref_title: str, ref_duration: int | None, limit: int = 10
 ) -> list[dict]:
-    """Ultra-fast pure-HTTP SoundCloud API v2 search (~0.13s, <1 MB RAM, detects Go+ 30s snippets)."""
+    """Ultra-fast pure-HTTP SoundCloud API v2 search (~0.13s, skips Go+ snippets and DRM encrypted-hls)."""
     results = []
     try:
         assert bot.session is not None
@@ -1074,8 +1275,9 @@ async def search_soundcloud_candidates(
             # Skip SoundCloud Go+ 30s snippets completely!
             if policy == "SNIPPET" or dur <= 40 or (full_dur > 45 and dur < full_dur - 15):
                 continue
-            transcodings = (item.get("media") or {}).get("transcodings") or []
-            if not transcodings:
+            open_trans = get_playable_sc_transcodings((item.get("media") or {}).get("transcodings") or [])
+            if not open_trans:
+                # Skip FairPlay/DRM-only tracks (cbc-encrypted-hls / ctr-encrypted-hls)
                 continue
 
             raw_title = (item.get("title") or query).strip()
@@ -1088,7 +1290,7 @@ async def search_soundcloud_candidates(
             results.append({
                 "id": f"sc:{item.get('id') or uuid.uuid4().hex[:8]}",
                 "url": item.get("permalink_url") or "",
-                "transcodings": transcodings,
+                "transcodings": open_trans,
                 "artist": artist,
                 "title": title,
                 "raw_title": raw_title,
@@ -1108,66 +1310,77 @@ async def search_soundcloud_candidates(
 async def download_soundcloud_direct(cand: dict, tmp_dir: str) -> dict:
     """
     Downloads SoundCloud track directly via HTTP progressive MP3 or zero-reencode ffmpeg -c copy HLS
-    (~1.0-1.5s total, ZERO yt-dlp startup overhead, ~15 MB RAM!).
+    (~1.0-1.5s total, ZERO yt-dlp startup overhead, ~15 MB RAM, skips FairPlay DRM streams).
     """
     assert bot.session is not None
     cid = await get_sc_client_id()
-    trans = cand.get("transcodings") or []
+    trans = get_playable_sc_transcodings(cand.get("transcodings") or [])
     if not cid or not trans:
-        if cand.get("url"):
-            return await download_via_ytdlp_cli(cand["url"], tmp_dir, is_youtube=False)
-        raise RuntimeError("No SoundCloud transcoding URL")
+        raise RuntimeError("No open (non-DRM) SoundCloud transcoding URL")
 
-    # Prefer direct progressive MP3 (zero ffmpeg!), then HLS AAC/M4A, then HLS MP3
-    pick = (
-        next((t for t in trans if (t.get("format") or {}).get("protocol") == "progressive"), None)
-        or next((t for t in trans if "mp4" in ((t.get("format") or {}).get("mime_type") or "")), None)
-        or next((t for t in trans if "mpeg" in ((t.get("format") or {}).get("mime_type") or "")), None)
-        or trans[0]
-    )
-    fmt = pick.get("format") or {}
-    proto = fmt.get("protocol") or ""
-    mime = (fmt.get("mime_type") or "").lower()
+    last_err = "SoundCloud download failed"
+    filepath = ""
+    ext = "m4a"
 
-    sep = "&" if "?" in pick["url"] else "?"
-    async with bot.session.get(f"{pick['url']}{sep}client_id={cid}", timeout=aiohttp.ClientTimeout(total=6)) as r:
-        if r.status != 200:
-            raise RuntimeError(f"SoundCloud transcoding HTTP {r.status}")
-        stream_url = (await r.json(content_type=None)).get("url")
-    if not stream_url:
-        raise RuntimeError("SoundCloud stream URL empty")
+    for pick in trans[:2]:
+        fmt = pick.get("format") or {}
+        proto = str(fmt.get("protocol") or "").lower()
+        mime = str(fmt.get("mime_type") or "").lower()
 
-    if proto == "progressive":
-        ext = "mp3" if "mpeg" in mime else "m4a"
-        filepath = os.path.join(tmp_dir, f"track.{ext}")
-        async with bot.session.get(stream_url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"SoundCloud stream HTTP {resp.status}")
-            with open(filepath, "wb") as f:
-                async for chunk in resp.content.iter_chunked(65536):
-                    f.write(chunk)
-    else:
-        if not FFMPEG_PATH:
-            return await download_via_ytdlp_cli(cand["url"], tmp_dir, is_youtube=False)
-        ext = "m4a" if "mp4" in mime else "mp3"
-        filepath = os.path.join(tmp_dir, f"track.{ext}")
-        cmd = [
-            FFMPEG_PATH, "-y", "-loglevel", "error", "-threads", "1",
-            "-i", stream_url, "-c", "copy",
-            *(["-movflags", "+faststart"] if ext == "m4a" else []),
-            filepath,
-        ]
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise RuntimeError("SoundCloud HLS ffmpeg timed out")
-        if proc.returncode != 0 or not os.path.exists(filepath):
-            raise RuntimeError(f"SoundCloud HLS error: {stderr.decode('utf-8', errors='replace').strip()[:180]}")
+            sep = "&" if "?" in pick["url"] else "?"
+            async with bot.session.get(f"{pick['url']}{sep}client_id={cid}", timeout=aiohttp.ClientTimeout(total=6)) as r:
+                if r.status != 200:
+                    last_err = f"SoundCloud transcoding HTTP {r.status}"
+                    continue
+                stream_url = (await r.json(content_type=None)).get("url")
+            if not stream_url:
+                last_err = "SoundCloud stream URL empty"
+                continue
 
-    if os.path.getsize(filepath) < 40_000:
-        raise RuntimeError("SoundCloud file too small")
+            if proto == "progressive":
+                ext = "mp3" if "mpeg" in mime else "m4a"
+                filepath = os.path.join(tmp_dir, f"track.{ext}")
+                async with bot.session.get(stream_url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                    if resp.status != 200:
+                        last_err = f"SoundCloud stream HTTP {resp.status}"
+                        continue
+                    with open(filepath, "wb") as f:
+                        async for chunk in resp.content.iter_chunked(65536):
+                            f.write(chunk)
+            else:
+                if not FFMPEG_PATH:
+                    raise RuntimeError("FFmpeg required for SoundCloud HLS")
+                ext = "m4a" if ("mp4" in mime or "aac" in str(pick.get("preset") or "").lower()) else "mp3"
+                filepath = os.path.join(tmp_dir, f"track.{ext}")
+                cmd = [
+                    FFMPEG_PATH, "-y", "-loglevel", "error", "-threads", "1",
+                    "-i", stream_url, "-c", "copy",
+                    *(["-movflags", "+faststart"] if ext == "m4a" else []),
+                    filepath,
+                ]
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                try:
+                    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=55)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    last_err = "SoundCloud HLS ffmpeg timed out"
+                    continue
+                if proc.returncode != 0 or not os.path.exists(filepath):
+                    last_err = f"SoundCloud HLS error: {stderr.decode('utf-8', errors='replace').strip()[:180]}"
+                    continue
+
+            if os.path.exists(filepath) and os.path.getsize(filepath) >= 40_000:
+                last_err = ""
+                break
+            last_err = "SoundCloud file too small"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+
+    if last_err or not filepath or not os.path.exists(filepath):
+        raise RuntimeError(last_err or "SoundCloud download failed")
 
     target_fmt = AUDIO_FORMAT if AUDIO_FORMAT in ("m4a", "mp3") else "m4a"
     if target_fmt == "mp3" and ext != "mp3" and FFMPEG_PATH:
@@ -1183,27 +1396,188 @@ async def download_soundcloud_direct(cand: dict, tmp_dir: str) -> dict:
     }
 
 
+def _studio_track_relevance(artist: str, title: str, album: str, query: str) -> tuple[bool, int]:
+    """Filters and scores a studio catalog result (iTunes/Deezer) against the user's search query."""
+    q_low = normalize_accents(query)
+    combined = normalize_accents(f"{artist} {title} {album}")
+    if any(w in combined and w not in q_low for w in ITUNES_BAD_WORDS):
+        return False, -100
+
+    q_tokens = tokenize(query)
+    if not q_tokens:
+        return True, 50
+
+    artist_overlap = token_match_ratio(q_tokens, artist)
+    full_overlap = token_match_ratio(q_tokens, f"{artist} {title}")
+
+    # If user typed artist + song (not just artist name), require real match on the full query
+    if len(q_tokens) >= 2 and artist_overlap < 0.85 and full_overlap < 0.6:
+        return False, -50
+
+    if len(q_tokens) == 1 and full_overlap < 0.99:
+        return False, -50
+
+    score = int(full_overlap * 100)
+    if artist_overlap >= 0.85:
+        score += 15
+    # Slight penalty for alternate versions unless requested
+    for kw in ("remix", "sped up", "speed up", "live", "acoustic", "instrumental", "radio edit"):
+        if kw in combined and kw not in q_low:
+            score -= 35
+    return True, score
+
+
+async def search_itunes_tracks(query: str, limit: int = 15) -> list[dict]:
+    """Pure-HTTP iTunes catalog search (~0.18s, zero keys)."""
+    results: list[dict] = []
+    try:
+        assert bot.session is not None
+        url = f"https://itunes.apple.com/search?term={quote(query)}&entity=song&limit={limit}"
+        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=3.5)) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json(content_type=None)
+
+        for item in data.get("results") or []:
+            artist = (item.get("artistName") or "").strip()
+            title = (item.get("trackName") or "").strip()
+            album = (item.get("collectionName") or "").strip()
+            dur_ms = item.get("trackTimeMillis") or 0
+            dur = round(dur_ms / 1000) if dur_ms else None
+            if not artist or not title or (dur and dur <= 35):
+                continue
+
+            ok, rel_score = _studio_track_relevance(artist, title, album, query)
+            if not ok:
+                continue
+
+            artwork = item.get("artworkUrl100", "")
+            cover_url = artwork.replace("100x100bb", "300x300bb") if artwork else ""
+            results.append({
+                "id": f"itunes:{item.get('trackId') or uuid.uuid4().hex[:8]}",
+                "url": "",
+                "artist": artist,
+                "title": title,
+                "album": album,
+                "duration": dur,
+                "duration_str": format_duration(dur),
+                "thumbnail": cover_url,
+                "source": "iTunes",
+                "catalog_verified": True,
+                "_rel": rel_score,
+            })
+    except Exception as e:
+        tlog("WARN", f"iTunes search error: {type(e).__name__}: {e}")
+    return results
+
+
+async def search_deezer_tracks(query: str, limit: int = 15) -> list[dict]:
+    """Pure-HTTP Deezer catalog search (~0.10s, zero keys — fills gaps where iTunes omits originals)."""
+    results: list[dict] = []
+    try:
+        assert bot.session is not None
+        url = f"https://api.deezer.com/search?q={quote(query)}&limit={limit}"
+        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=3.5)) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json(content_type=None)
+
+        for item in data.get("data") or []:
+            artist = ((item.get("artist") or {}).get("name") or "").strip()
+            title = (item.get("title") or "").strip()
+            alb = item.get("album") or {}
+            album = (alb.get("title") or "").strip()
+            dur = item.get("duration")
+            if not artist or not title or (dur and int(dur) <= 35):
+                continue
+
+            ok, rel_score = _studio_track_relevance(artist, title, album, query)
+            if not ok:
+                continue
+
+            cover_url = alb.get("cover_medium") or alb.get("cover_big") or alb.get("cover") or ""
+            results.append({
+                "id": f"dz:{item.get('id') or uuid.uuid4().hex[:8]}",
+                "url": "",
+                "artist": artist,
+                "title": title,
+                "album": album,
+                "duration": int(dur) if dur else None,
+                "duration_str": format_duration(dur),
+                "thumbnail": cover_url,
+                "source": "Deezer",
+                "catalog_verified": True,
+                "_rel": rel_score + 5,  # Slight tie-break boost for Deezer studio relevance ranking
+            })
+    except Exception as e:
+        tlog("WARN", f"Deezer search error: {type(e).__name__}: {e}")
+    return results
+
+
+def _dedupe_track_key(artist: str, title: str) -> str:
+    clean_t = _strip_feat_clause(title)
+    a = re.sub(r"[^a-z0-9а-яёіїєґ]+", "", normalize_accents(artist))
+    t = re.sub(r"[^a-z0-9а-яёіїєґ]+", "", normalize_accents(clean_t or title))
+    return f"{a}|{t}"
+
+
 async def search_tracks_async(query: str) -> list[dict]:
-    """Fast chat & Mini App search (~0.6s): pure-HTTP YouTube first, Audius/SoundCloud backup if empty."""
+    """
+    Variant A parallel search (~0.3s, <2 MB RAM):
+      - Official studio catalog (iTunes + Deezer) on top (clean Artist — Title + exact duration)
+      - Playable SoundCloud tracks (non-snippet, non-DRM) mixed below for underground / unreleased music
+      - YouTube HTTP search only as last-resort backup if both catalog and SoundCloud returned 0 tracks.
+    """
     t0 = time.perf_counter()
-    tlog("SEARCH", f"Querying {Colors.BOLD}YouTube{Colors.RESET} ({query})...")
-    tracks = await search_youtube_http(query, limit=MAX_SEARCH_RESULTS)
+    tlog("SEARCH", f"Querying {Colors.BOLD}iTunes + Deezer + SoundCloud{Colors.RESET} ({query})...")
+
+    it_tracks, dz_tracks, sc_tracks = await asyncio.gather(
+        search_itunes_tracks(query, limit=15),
+        search_deezer_tracks(query, limit=15),
+        search_soundcloud_candidates(query, "", "", None, limit=15),
+    )
+
+    # Merge & deduplicate official studio catalog (Deezer + iTunes)
+    studio_merged: list[dict] = []
+    seen_keys: set[str] = set()
+    studio_pool = sorted(dz_tracks + it_tracks, key=lambda x: x.get("_rel", 0), reverse=True)
+    for tr in studio_pool:
+        k = _dedupe_track_key(tr["artist"], tr["title"])
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        tr.pop("_rel", None)
+        studio_merged.append(tr)
+
+    # Keep top studio hits (up to 10), then append unique playable SoundCloud tracks
+    sc_sorted = sorted(sc_tracks, key=lambda x: x.get("_score", 0), reverse=True)
+    sc_unique: list[dict] = []
+    for tr in sc_sorted:
+        k = _dedupe_track_key(tr["artist"], tr["title"])
+        # Also skip if SoundCloud title+artist duplicates an already listed studio hit
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        tr.pop("_score", None)
+        tr.pop("_strict", None)
+        sc_unique.append(tr)
+
+    tracks = (studio_merged[:10] + sc_unique)[:MAX_SEARCH_RESULTS]
+    if len(tracks) < MAX_SEARCH_RESULTS and len(studio_merged) > 10:
+        tracks.extend(studio_merged[10 : MAX_SEARCH_RESULTS - len(tracks) + 10])
+        tracks = tracks[:MAX_SEARCH_RESULTS]
+
     if not tracks:
-        tlog("WARN", "YouTube HTTP search returned empty, falling back to Audius + SoundCloud...")
-        aud, sc = await asyncio.gather(
-            search_audius_candidates(query, "", "", None, limit=10),
-            search_soundcloud_candidates(query, "", "", None, limit=10),
-        )
-        tracks = sorted(aud + sc, key=lambda x: x.get("_score", 0), reverse=True)
-        for tr in tracks:
-            tr.pop("_score", None)
-            tr.pop("_strict", None)
+        tlog("WARN", "iTunes/Deezer/SoundCloud returned empty, falling back to YouTube HTTP search...")
+        tracks = await search_youtube_http(query, limit=MAX_SEARCH_RESULTS)
+
     elapsed = time.perf_counter() - t0
     tlog(
         "SEARCH",
-        f"Search summary: {Colors.BOLD}{len(tracks[:MAX_SEARCH_RESULTS])}{Colors.RESET} tracks found in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
+        f"Search summary: {Colors.BOLD}{len(tracks)}{Colors.RESET} tracks "
+        f"(Studio={len(studio_merged[:10])}, SC={len(sc_unique)}) in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
     )
-    return tracks[:MAX_SEARCH_RESULTS]
+    return tracks
 
 
 # =====================================================================
@@ -1303,16 +1677,22 @@ async def download_audius_direct(cand: dict, tmp_dir: str) -> dict:
 
 
 async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> dict:
-    """Downloads audio via short-lived yt-dlp CLI subprocess (all RAM reclaimed instantly on exit)."""
+    """
+    Downloads audio via short-lived yt-dlp CLI subprocess (all RAM reclaimed instantly on exit).
+    IMPORTANT: Does NOT skip HLS — web_safari HLS M4A works with cookies WITHOUT requiring a PO Token!
+    """
     target_fmt = AUDIO_FORMAT if AUDIO_FORMAT in ("m4a", "mp3") else "m4a"
     has_cookies = bool(COOKIES_FILE and os.path.exists(COOKIES_FILE))
 
-    # Distinct fallback clients: default first, then tv/android_vr/mweb (avoids repeating web_authed!)
-    strategies: list[str | None] = (
-        [None, "tv,android_vr,mweb"]
-        if is_youtube
-        else [None]
-    )
+    # Single combined strategy with all working non-PO-token clients (avoids 4x 40s restarts on 0.1 vCPU!)
+    if is_youtube:
+        strategies: list[str | None] = (
+            ["tv_downgraded,web_safari,web", "tv,mweb"]
+            if has_cookies
+            else ["default,web_safari", "tv_simply,android_vr"]
+        )
+    else:
+        strategies = [None]
 
     last_err = "Download failed"
     for idx, clients in enumerate(strategies, start=1):
@@ -1322,7 +1702,7 @@ async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> di
             except OSError:
                 pass
 
-        # Includes /best[height<=480]/best fallback (progressive mp4 itag=18 -> instant -c:a copy to .m4a!)
+        # Includes HLS M4A (web_safari) and /best[height<=480]/best fallback (-c:a copy to .m4a!)
         fmt_expr = (
             "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best[height<=480]/best"
             if target_fmt == "m4a"
@@ -1352,7 +1732,7 @@ async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> di
         if is_youtube and has_cookies and COOKIES_FILE:
             args += ["--cookies", COOKIES_FILE]
         if is_youtube:
-            ext_arg = "youtube:skip=hls,translated_subs"
+            ext_arg = "youtube:skip=translated_subs"
             if clients:
                 ext_arg += f";player_client={clients}"
             args += ["--extractor-args", ext_arg]
@@ -1402,6 +1782,10 @@ async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> di
 
         clean_err = re.sub(r"\x1b\[[0-9;]*m", "", err or out).strip().splitlines()
         last_err = clean_err[-1][:260] if clean_err else f"exit code {rc}"
+        err_low = last_err.lower()
+        # Fail fast if cookies/IP were bot-checked — retrying another client wastes 40s for nothing
+        if "sign in to confirm" in err_low or "not a bot" in err_low:
+            break
         if idx < len(strategies):
             tlog("WARN", f"YouTube strategy #{idx} failed ({last_err}). Trying fallback client...")
 
@@ -1410,14 +1794,14 @@ async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> di
 
 async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: str = ""):
     """
-    Fast v5 pipeline (~40 MB RAM, zero remixes, clean iTunes tags):
+    Fast v6 Variant A pipeline (~40-55 MB RAM, zero remixes, clean studio tags):
       0. Instant Telegram file_id cache (~0.2s)
-      1. Parallel iTunes verification + pure-HTTP SoundCloud search (~0.25s total)
-      2. If SoundCloud has a STRICT studio original (duration matches iTunes ±10-16s, zero remix/slowed,
-         distinctive title & artist matched, full non-snippet) -> direct download (~1.3s, 0 cookies!)
-      3. Otherwise -> download original from YouTube via YT_COOKIES_B64 + yt-dlp + ffmpeg
-      4. Only if YouTube also fails -> Audius (3s) / best non-snippet SoundCloud fallback
-      5. Embed clean official iTunes Artist/Title/Album + 300x300 cover -> IPv4 upload to Telegram
+      1. Studio metadata (already verified if clicked from iTunes/Deezer search, or parallel Deezer+iTunes lookup)
+         + pure-HTTP open SoundCloud search (skips Go+ snippets and FairPlay encrypted-hls skd://)
+      2. SoundCloud FIRST: direct open original (~1.3s) if user clicked a SoundCloud track or SC has a strict original
+      3. YouTube fallback (via YT_COOKIES_B64 + yt-dlp with web_safari HLS + ffmpeg, fast-fail on global errors)
+      4. Last-resort fallback: Audius (3s) / best open SoundCloud candidate
+      5. Embed clean official Artist/Title/Album + cover -> IPv4 upload to Telegram -> delete temp folder
     """
     total_start = time.perf_counter()
     init_artist = track_data.get("artist") or "Unknown Artist"
@@ -1435,11 +1819,15 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
 
     try:
         # Step 0: Check Telegram file_id cache first!
-        direct_vid_id = track_data.get("id") or extract_youtube_id(track_data.get("url") or "")
-        yt_cache_key = f"yt:{direct_vid_id}" if direct_vid_id and not str(direct_vid_id).startswith(("sc:", "audius:")) else None
+        raw_id = str(track_data.get("id") or "")
+        direct_yt_id = extract_youtube_id(track_data.get("url") or "") or (
+            raw_id if raw_id and not raw_id.startswith(("sc:", "audius:", "itunes:", "dz:")) else None
+        )
+        yt_cache_key = f"yt:{direct_yt_id}" if direct_yt_id else None
+        catalog_cache_key = raw_id if raw_id.startswith(("itunes:", "dz:", "sc:")) else None
         text_cache_key = make_track_cache_key(init_artist, init_title) if init_artist != "Unknown Artist" else None
 
-        cached = get_cached_file_id(yt_cache_key, text_cache_key)
+        cached = get_cached_file_id(catalog_cache_key, yt_cache_key, text_cache_key)
         if cached:
             tlog("CACHE", f"Instant cache hit ➔ delivering to chat {chat_id} {user_label}")
             try:
@@ -1449,32 +1837,58 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
             except Exception as ce:
                 tlog("WARN", f"Cached file_id expired ({ce}), downloading fresh...")
 
-        # Step 1: Run iTunes metadata lookup + pure-HTTP SoundCloud search IN PARALLEL (~0.25s!)
+        # Step 1: Studio metadata + SoundCloud candidates in parallel (~0.15-0.25s!)
+        is_direct_sc_pick = bool(
+            track_data.get("source") == "SoundCloud" and get_playable_sc_transcodings(track_data.get("transcodings") or [])
+        )
+        is_catalog_pick = bool(track_data.get("catalog_verified"))
         initial_sc_q = (
             f"{init_artist} {init_title}".strip()
             if init_artist != "Unknown Artist"
             else query_str
         )
         t_lookup = time.perf_counter()
-        itunes_meta, sc_cands = await asyncio.gather(
-            fetch_itunes_metadata(init_artist, init_title, query_str),
-            search_soundcloud_candidates(initial_sc_q, init_artist, init_title, track_data.get("duration"), limit=8),
-        )
-        ref_artist = itunes_meta["artist"] if itunes_meta["found"] else init_artist
-        ref_title = itunes_meta["title"] if itunes_meta["found"] else init_title
-        ref_duration = itunes_meta.get("duration") or track_data.get("duration")
+
+        if is_catalog_pick:
+            # Already verified from iTunes/Deezer search — zero extra metadata lookup needed!
+            official_meta = {
+                "found": True,
+                "source": track_data.get("source") or "Catalog",
+                "artist": init_artist,
+                "title": init_title,
+                "album": track_data.get("album") or "",
+                "duration": track_data.get("duration"),
+                "cover_url": track_data.get("thumbnail") or "",
+            }
+            sc_cands = await search_soundcloud_candidates(
+                initial_sc_q, init_artist, init_title, official_meta.get("duration"), limit=10
+            )
+        elif is_direct_sc_pick:
+            # User explicitly chose this SoundCloud track — check official catalog only for cleaner tags/cover
+            official_meta = await fetch_official_metadata(init_artist, init_title, query_str)
+            sc_cands = []
+        else:
+            # Mini App / YouTube / text request — run Deezer+iTunes & SoundCloud in parallel!
+            official_meta, sc_cands = await asyncio.gather(
+                fetch_official_metadata(init_artist, init_title, query_str),
+                search_soundcloud_candidates(initial_sc_q, init_artist, init_title, track_data.get("duration"), limit=10),
+            )
+
+        ref_artist = official_meta["artist"] if official_meta["found"] else init_artist
+        ref_title = official_meta["title"] if official_meta["found"] else init_title
+        ref_duration = official_meta.get("duration") or track_data.get("duration")
         search_q = (
             f"{ref_artist} {ref_title}".strip()
             if ref_artist != "Unknown Artist"
             else query_str
         )
 
-        # Check cache again with official iTunes artist+title!
-        itunes_cache_key = make_track_cache_key(ref_artist, ref_title) if itunes_meta["found"] else None
-        if itunes_cache_key and itunes_cache_key != text_cache_key:
-            cached = get_cached_file_id(itunes_cache_key)
+        # Check cache again with official studio artist+title!
+        official_cache_key = make_track_cache_key(ref_artist, ref_title) if official_meta["found"] else None
+        if official_cache_key and official_cache_key != text_cache_key:
+            cached = get_cached_file_id(official_cache_key)
             if cached:
-                tlog("CACHE", f"Instant cache hit (iTunes match) ➔ chat {chat_id} {user_label}")
+                tlog("CACHE", f"Instant cache hit (studio match) ➔ chat {chat_id} {user_label}")
                 try:
                     await bot.send_audio_cached(chat_id, cached["file_id"])
                     await bot.delete_message(chat_id, progress_msg_id)
@@ -1482,7 +1896,7 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
                 except Exception:
                     pass
 
-        # Re-score SoundCloud candidates using verified iTunes artist/title/duration!
+        # Score SoundCloud candidates against verified studio artist/title/duration
         for c in sc_cands:
             sc_score, sc_strict = score_candidate(
                 c["raw_title"], c["channel"], c["duration"], query_str, ref_artist, ref_title, ref_duration
@@ -1493,15 +1907,27 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
         strict_sc = [c for c in sc_cands if c["_strict"]]
         non_strict_sc = [c for c in sc_cands if not c["_strict"]]
 
+        # If user explicitly clicked a SoundCloud track from search, prioritize it first!
+        if is_direct_sc_pick:
+            direct_sc_cand = dict(track_data)
+            direct_sc_cand.setdefault("raw_title", init_title)
+            direct_sc_cand.setdefault("_score", 200)
+            direct_sc_cand["_strict"] = True
+            strict_sc = [direct_sc_cand] + strict_sc
+
+        cat_label = official_meta.get("source") or "Catalog"
         tlog(
             "SEARCH",
-            f"iTunes={'OK' if itunes_meta['found'] else 'miss'} (dur={ref_duration or '?'}s) │ "
-            f"SoundCloud: {len(sc_cands)} tracks ({Colors.GREEN}{len(strict_sc)} strict original{Colors.RESET}) "
+            f"Catalog={cat_label if official_meta['found'] else 'miss'} (dur={ref_duration or '?'}s) │ "
+            f"SoundCloud: {len(sc_cands) + (1 if is_direct_sc_pick else 0)} open tracks "
+            f"({Colors.GREEN}{len(strict_sc)} strict original{Colors.RESET}) "
             f"in {Colors.YELLOW}{time.perf_counter()-t_lookup:.2f}s{Colors.RESET}",
         )
 
-        # Start downloading 300x300 cover art in background while audio downloads!
-        cover_task = asyncio.create_task(download_image_bytes(itunes_meta.get("cover_url") or ""))
+        # Start downloading official cover art in background while audio downloads!
+        cover_task = asyncio.create_task(
+            download_image_bytes(official_meta.get("cover_url") or track_data.get("thumbnail") or "")
+        )
 
         os.makedirs(tmp_dir, exist_ok=True)
         dl_result = None
@@ -1509,7 +1935,7 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
         dl_time = 0.0
 
         async with DOWNLOAD_SEMAPHORE:
-            # Step 2: Fast path (~1.3s!) — ONLY if SoundCloud has a 100% VERIFIED ORIGINAL (duration + title + artist)
+            # Step 2: SoundCloud FIRST (~1.3s!) — ONLY strict verified originals (or user-selected SC track)
             for cand in strict_sc[:2]:
                 tlog(
                     "DL",
@@ -1523,9 +1949,9 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
                     used_cand = cand
                     break
                 except Exception as err:
-                    tlog("WARN", f"Direct SoundCloud failed ({err}). Trying YouTube...")
+                    tlog("WARN", f"Direct SoundCloud failed ({err}). Trying next...")
 
-            # Step 3: YouTube Original (via YT_COOKIES_B64 + yt-dlp + ffmpeg) whenever SoundCloud has no exact original
+            # Step 3: YouTube Fallback (via YT_COOKIES_B64 + yt-dlp + ffmpeg) whenever SoundCloud has no exact original
             if not dl_result:
                 yt_urls = []
                 if track_data.get("url") and "youtube.com" in str(track_data["url"]):
@@ -1549,9 +1975,18 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
                         used_cand = cand
                         break
                     except Exception as err:
-                        tlog("WARN", f"YouTube attempt #{idx} failed ({err}).")
+                        err_str = str(err)
+                        tlog("WARN", f"YouTube attempt #{idx} failed ({err_str}).")
+                        err_low = err_str.lower()
+                        # Don't burn another 40s on video #2 if YouTube returned a global bot/format block
+                        if (
+                            "sign in to confirm" in err_low
+                            or "not a bot" in err_low
+                            or "requested format is not available" in err_low
+                        ):
+                            break
 
-            # Step 4: Fallback ONLY if YouTube also failed (Audius 3s -> best SoundCloud)
+            # Step 4: Last-resort fallback ONLY if YouTube also failed (Audius 3s -> best open SoundCloud)
             if not dl_result:
                 aud_cands = await search_audius_candidates(search_q, ref_artist, ref_title, ref_duration, limit=4)
                 fallbacks = sorted(aud_cands + non_strict_sc, key=lambda x: (x["_strict"], x["_score"]), reverse=True)
@@ -1599,11 +2034,11 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
             )
             return
 
-        # Clean official metadata: ALWAYS prefer verified iTunes Artist & Title -> YouTube -> never SoundCloud reuploader!
-        if itunes_meta["found"]:
-            artist = itunes_meta["artist"]
-            title = itunes_meta["title"]
-            album = itunes_meta.get("album") or ""
+        # Clean official metadata: ALWAYS prefer verified iTunes/Deezer Artist & Title -> clean search item
+        if official_meta["found"]:
+            artist = official_meta["artist"]
+            title = official_meta["title"]
+            album = official_meta.get("album") or ""
         else:
             artist = init_artist if init_artist != "Unknown Artist" else used_cand.get("artist", "Unknown Artist")
             title = init_title if init_title != "Unknown Track" else used_cand.get("title", "Track")
@@ -1648,10 +2083,11 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
             used_yt_id = extract_youtube_id(used_cand.get("url") or "")
             save_cached_file_id(
                 [
+                    catalog_cache_key,
                     yt_cache_key,
                     f"yt:{used_yt_id}" if used_yt_id else None,
                     text_cache_key,
-                    itunes_cache_key,
+                    official_cache_key,
                     make_track_cache_key(artist, title),
                 ],
                 audio_obj["file_id"],
@@ -1715,7 +2151,9 @@ async def api_search(request: web.Request):
         return web.json_response({"ok": False, "error": "Empty query"}, status=400, headers=CORS_HEADERS)
 
     tracks = await search_tracks_async(query)
-    return web.json_response({"ok": True, "results": tracks}, headers=CORS_HEADERS)
+    # Strip internal transcodings blobs from public HTTP JSON payload
+    public_tracks = [{k: v for k, v in t.items() if k != "transcodings"} for t in tracks]
+    return web.json_response({"ok": True, "results": public_tracks}, headers=CORS_HEADERS)
 
 
 async def api_download(request: web.Request):
