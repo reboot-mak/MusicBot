@@ -1,24 +1,18 @@
-# Single-container Dockerfile for Render / VPS:
-# Python 3.12 + Node.js 22 + FFmpeg + bgutil PO Token HTTP server + Telegram Music Bot
+# Ultra-lightweight Render Free (512 MB RAM) Dockerfile:
+# Python 3.12 + FFmpeg + QuickJS-ng (~1.2 MB binary, ~8 MB RAM instead of Node.js + bgutil's ~350 MB!)
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONUTF8=1
+    PYTHONUTF8=1 \
+    MALLOC_ARENA_MAX=2
 
-# Install FFmpeg, Git, curl, and Node.js 22 (serves as both yt-dlp JS runtime & bgutil POT server)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg git ca-certificates curl gnupg \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+      ffmpeg ca-certificates curl \
+    && curl -fsSL "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-x86_64" -o /usr/local/bin/qjs \
+    && chmod +x /usr/local/bin/qjs \
+    && apt-get purge -y --auto-remove curl \
     && rm -rf /var/lib/apt/lists/*
-
-# Build bgutil-ytdlp-pot-provider HTTP server (generates anonymous YouTube PO Tokens locally)
-RUN git clone --single-branch --branch 2.0.2 --depth 1 \
-      https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
-    && cd /opt/bgutil/server \
-    && npm ci \
-    && npx tsc
 
 WORKDIR /app
 
