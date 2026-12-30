@@ -1,12 +1,14 @@
 import asyncio
 from datetime import datetime
 import base64
+import gc
 import json
 import logging
 import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import uuid
@@ -39,7 +41,7 @@ if os.name == "nt":
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
 # 👇 2. YOUR NETLIFY / RENDER MINI APP URL:
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://tg-music-bot-yt.onrender.com/")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://tg-music-bot-yt.onrender.com")
 
 # 👇 3. NUMBER OF SONGS PER PAGE IN CHAT SEARCH:
 ITEMS_PER_PAGE = 5
@@ -47,10 +49,10 @@ MAX_SEARCH_RESULTS = 25
 
 PORT = int(os.getenv("PORT", 8080))
 
-# 👇 4. DOWNLOAD ENGINE SETTINGS (optional env overrides for Render / VPS):
-AUDIO_FORMAT = os.getenv("AUDIO_FORMAT", "m4a").lower()  # "m4a" (fast, no re-encode when m4a) or "mp3"
+# 👇 4. DOWNLOAD ENGINE SETTINGS (tuned for Render 512 MB RAM):
+AUDIO_FORMAT = os.getenv("AUDIO_FORMAT", "m4a").lower()  # "m4a" (zero re-encode when m4a!) or "mp3"
 AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192")
-MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))
+MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1"))
 ENABLE_FILE_CACHE = os.getenv("ENABLE_FILE_CACHE", "1") == "1"
 YT_PROXY = os.getenv("YT_PROXY", "").strip()              # Optional proxy URL if needed
 YT_COOKIES_B64 = os.getenv("YT_COOKIES_B64", "").strip()  # Optional base64 Netscape cookies.txt
@@ -131,20 +133,30 @@ def find_ffmpeg() -> str | None:
 
 
 def detect_js_runtimes() -> dict:
-    """Detects available JS runtimes required by yt-dlp to solve YouTube challenges."""
-    runtimes = {}
+    """Picks the lightest available JS runtime (QuickJS uses ~8 MB RAM vs Node's ~100 MB)."""
     for name, bin_names in (
+        ("quickjs", ("qjs", "quickjs")),
         ("deno", ("deno",)),
         ("node", ("node",)),
         ("bun", ("bun",)),
-        ("quickjs", ("qjs", "quickjs")),
     ):
         for b in bin_names:
             path = shutil.which(b)
             if path:
-                runtimes[name] = {"path": path}
-                break
-    return runtimes
+                return {name: {"path": path}}
+    return {}
+
+
+def get_ram_mb() -> float | None:
+    """Returns current process RSS memory in MB on Linux (useful on Render 512 MB)."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        pass
+    return None
 
 
 def prepare_cookies_file() -> str | None:
@@ -154,7 +166,8 @@ def prepare_cookies_file() -> str | None:
     if not YT_COOKIES_B64:
         return None
     try:
-        raw = base64.b64decode(YT_COOKIES_B64)
+        cleaned = re.sub(r"\s+", "", YT_COOKIES_B64)
+        raw = base64.b64decode(cleaned)
         path = os.path.join(DOWNLOAD_DIR, ".cookies.txt")
         with open(path, "wb") as f:
             f.write(raw)
@@ -174,7 +187,7 @@ DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
 
 def base_ydl_opts() -> dict:
-    """Base yt-dlp options modeled on YT Audio Downloader (modern clients + JS runtime + FFmpeg)."""
+    """Base yt-dlp options tuned for low RAM on Render (512 MB) + QuickJS + FFmpeg."""
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -183,6 +196,7 @@ def base_ydl_opts() -> dict:
         "socket_timeout": 20,
         "retries": 3,
         "fragment_retries": 3,
+        "http_chunk_size": 2 * 1024 * 1024,
     }
     if FFMPEG_PATH:
         opts["ffmpeg_location"] = FFMPEG_PATH
@@ -198,8 +212,12 @@ def base_ydl_opts() -> dict:
 def print_startup_banner(bot_info: types.User):
     """Renders an informative startup dashboard in the terminal."""
     abs_dl_dir = os.path.abspath(DOWNLOAD_DIR)
-    js_str = ", ".join(JS_RUNTIMES.keys()) if JS_RUNTIMES else "none (install node/deno/qjs)"
+    js_str = ", ".join(JS_RUNTIMES.keys()) if JS_RUNTIMES else "none (install qjs/node/deno)"
     ff_str = "OK" if FFMPEG_PATH else "not found"
+    ck_str = f"OK ({os.path.getsize(COOKIES_FILE) // 1024} KB)" if COOKIES_FILE and os.path.exists(COOKIES_FILE) else "none"
+    px_str = "OK" if YT_PROXY else "none"
+    ram = get_ram_mb()
+    ram_str = f"{ram:.1f} MB" if ram is not None else "n/a"
     line = "─" * 68
     print(f"\n{Colors.CYAN}╭{line}╮{Colors.RESET}")
     print(
@@ -222,6 +240,9 @@ def print_startup_banner(bot_info: types.User):
     )
     print(
         f"{Colors.CYAN}│{Colors.RESET}  ⚙️ {Colors.BOLD}Engine      :{Colors.RESET} yt-dlp {yt_dlp.version.__version__} │ FFmpeg: {Colors.GREEN}{ff_str}{Colors.RESET} │ JS: {Colors.CYAN}{js_str}{Colors.RESET}"
+    )
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  🔑 {Colors.BOLD}Auth / RAM  :{Colors.RESET} Cookies: {Colors.GREEN if ck_str.startswith('OK') else Colors.GRAY}{ck_str}{Colors.RESET} │ Proxy: {px_str} │ RAM: {Colors.YELLOW}{ram_str}{Colors.RESET}"
     )
     print(
         f"{Colors.CYAN}│{Colors.RESET}  📂 {Colors.BOLD}Downloads   :{Colors.RESET} {Colors.GRAY}{abs_dl_dir}{Colors.RESET}"
@@ -705,30 +726,62 @@ def _find_audio_in_dir(folder: str, preferred_ext: str | None = None) -> str | N
     return files[0] if files else None
 
 
+def _convert_audio_low_ram(src_path: str, target_fmt: str) -> str:
+    """Single-threaded low-RAM FFmpeg conversion (only called if source isn't already target_fmt)."""
+    out_path = os.path.splitext(src_path)[0] + f".{target_fmt}"
+    if os.path.abspath(out_path) == os.path.abspath(src_path):
+        out_path = os.path.splitext(src_path)[0] + f"_conv.{target_fmt}"
+
+    codec_args = (
+        ["-c:a", "libmp3lame", "-b:a", f"{AUDIO_BITRATE}k"]
+        if target_fmt == "mp3"
+        else ["-c:a", "aac", "-b:a", f"{AUDIO_BITRATE}k", "-movflags", "+faststart"]
+    )
+    cmd = [
+        FFMPEG_PATH,
+        "-y",
+        "-loglevel",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        src_path,
+        "-vn",
+        *codec_args,
+        out_path,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    if proc.returncode != 0 or not os.path.exists(out_path):
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg conversion failed: {err[:250]}")
+    try:
+        os.remove(src_path)
+    except OSError:
+        pass
+    return out_path
+
+
 def download_raw_audio_sync(url: str) -> dict:
     """
-    Downloads original audio directly from YouTube (same engine as YT Audio Downloader):
-    - Uses modern yt-dlp defaults + JS runtime + bgutil PO Token (if running)
+    Downloads original audio directly from YouTube with minimal RAM footprint:
+    - Uses QuickJS-ng (~8 MB) + yt-dlp modern clients (+ cookies if YT_COOKIES_B64 is set)
     - Downloads inside an isolated per-job temp folder (cleaned up by caller)
-    - Keeps native .m4a without re-encoding when AUDIO_FORMAT=m4a, or converts via FFmpeg
-      if YouTube serves webm/opus or AUDIO_FORMAT=mp3 so tags & cover art always work.
+    - Zero re-encoding (no FFmpeg spawned at all!) when YouTube already gives .m4a and AUDIO_FORMAT=m4a
+    - Single-threaded low-RAM FFmpeg fallback only if YouTube serves .webm/.opus or AUDIO_FORMAT=mp3
     """
     job_id = uuid.uuid4().hex[:12]
     tmp_dir = os.path.join(DOWNLOAD_DIR, ".tmp", job_id)
     os.makedirs(tmp_dir, exist_ok=True)
 
     target_fmt = AUDIO_FORMAT if AUDIO_FORMAT in ("m4a", "mp3") else "m4a"
+    has_cookies = bool(COOKIES_FILE and os.path.exists(COOKIES_FILE))
 
-    # Try modern yt-dlp defaults first (uses bgutil PO Token + JS runtime if available),
-    # then a fallback client chain if the first attempt hits 403/bot-check on cloud IPs.
-    client_strategies = [
-        None,  # yt-dlp modern default (best!)
-        ["tv_simply", "tv_downgraded", "mweb", "android_vr"],
-    ]
+    client_strategies = (
+        [None, ["web", "tv_downgraded"]] if has_cookies else [None, ["android_vr", "mweb"]]
+    )
 
     last_error = None
     for idx, clients in enumerate(client_strategies, start=1):
-        # Clean temp dir between retries
         for f in os.listdir(tmp_dir):
             try:
                 os.remove(os.path.join(tmp_dir, f))
@@ -740,19 +793,9 @@ def download_raw_audio_sync(url: str) -> dict:
             "format": "bestaudio[ext=m4a]/bestaudio/best" if target_fmt == "m4a" else "bestaudio/best",
             "paths": {"home": tmp_dir},
             "outtmpl": f"{job_id}.%(ext)s",
-            "postprocessors": [],
         })
         if clients:
             ydl_opts["extractor_args"] = {"youtube": {"player_client": clients}}
-
-        # If target is mp3, always extract to mp3; if target is m4a, FFmpegExtractAudio
-        # skips re-encoding when source is already m4a and only converts webm/opus -> m4a!
-        if FFMPEG_PATH:
-            ydl_opts["postprocessors"].append({
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": target_fmt,
-                "preferredquality": AUDIO_BITRATE,
-            })
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -766,16 +809,20 @@ def download_raw_audio_sync(url: str) -> dict:
                         filepath = rd["filepath"]
                         break
                 if not filepath:
-                    filepath = _find_audio_in_dir(tmp_dir, target_fmt if FFMPEG_PATH else None)
+                    filepath = _find_audio_in_dir(tmp_dir)
                 if not filepath or not os.path.exists(filepath):
                     raise FileNotFoundError("Audio file not found on disk after yt-dlp finished.")
+
+                ext = os.path.splitext(filepath)[1].lstrip(".").lower()
+                if ext != target_fmt and FFMPEG_PATH:
+                    filepath = _convert_audio_low_ram(filepath, target_fmt)
+                    ext = target_fmt
 
                 artist, title = extract_artist_and_title(info)
                 thumbnail = info.get("thumbnail") or ""
                 if not thumbnail and info.get("thumbnails"):
                     thumbnail = info["thumbnails"][-1].get("url") or ""
 
-                ext = os.path.splitext(filepath)[1].lstrip(".").lower() or target_fmt
                 return {
                     "video_id": info.get("id") or extract_youtube_id(url),
                     "filepath": filepath,
@@ -783,7 +830,7 @@ def download_raw_audio_sync(url: str) -> dict:
                     "artist": artist,
                     "title": title,
                     "duration": info.get("duration"),
-                    "ext": ext,
+                    "ext": ext or target_fmt,
                     "abr": info.get("abr"),
                     "thumbnail": thumbnail,
                 }
@@ -1000,6 +1047,10 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
                 tlog("CLEAN", f"Temporary folder deleted from disk: {os.path.basename(tmp_dir)}")
             except OSError as e:
                 tlog("WARN", f"Failed to delete temporary folder: {e}")
+        gc.collect()
+        ram = get_ram_mb()
+        if ram is not None:
+            tlog("CLEAN", f"Memory usage after cleanup: {ram:.1f} MB RSS")
 
 
 # =====================================================================
