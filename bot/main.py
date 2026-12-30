@@ -1,33 +1,46 @@
 import asyncio
 from datetime import datetime
-import gc
+import html
+import io
 import json
 import logging
 import os
 import re
-import shutil
-import socket
 import sqlite3
 import sys
 import time
-import unicodedata
 import uuid
 from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BufferedInputFile,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    WebAppInfo,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 from mutagen.id3 import APIC, ID3, TALB, TIT2, TPE1, TPE2, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
+import yt_dlp
 
 # Enable ANSI escape sequences in Windows terminal (PowerShell / CMD)
 if os.name == "nt":
     os.system("")
 
 # =====================================================================
-# 👇 1. YOUR BOT TOKEN:
+# 👇 1. YOUR BOT TOKEN & ADMIN ID:
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "1190151831"))
 
-# 👇 2. YOUR RENDER / NETLIFY MINI APP URL:
+# 👇 2. YOUR RENDER MINI APP URL:
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://tg-music-bot-yt.onrender.com")
 
 # 👇 3. NUMBER OF SONGS PER PAGE IN CHAT SEARCH:
@@ -35,18 +48,8 @@ ITEMS_PER_PAGE = 5
 MAX_SEARCH_RESULTS = 25
 
 PORT = int(os.getenv("PORT", 8080))
-
-# 👇 4. DOWNLOAD ENGINE SETTINGS (Ultra-Low-RAM, Zero YouTube / Zero Cookies):
-AUDIO_FORMAT = os.getenv("AUDIO_FORMAT", "m4a").lower()   # "m4a" (fastest, zero re-encode) or "mp3"
-AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192")
-MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1"))
-ENABLE_FILE_CACHE = os.getenv("ENABLE_FILE_CACHE", "1") == "1"
+BOT_STARTED_AT = time.time()
 # =====================================================================
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
 
 
 # =====================================================================
@@ -69,6 +72,7 @@ class Colors:
 
 TAG_STYLES = {
     "SYSTEM": (Colors.CYAN, "⚙️"),
+    "ADMIN": (Colors.YELLOW, "🛡️"),
     "USER": (Colors.MAGENTA, "👤"),
     "WEBAPP": (Colors.MAGENTA, "📱"),
     "SEARCH": (Colors.BLUE, "🔎"),
@@ -76,7 +80,6 @@ TAG_STYLES = {
     "DL": (Colors.CYAN, "⬇️"),
     "META": (Colors.GREEN, "🎨"),
     "SEND": (Colors.GREEN, "🚀"),
-    "CACHE": (Colors.GREEN, "⚡"),
     "CLEAN": (Colors.GRAY, "🗑️"),
     "API": (Colors.BLUE, "🌐"),
     "WARN": (Colors.YELLOW, "⚠️"),
@@ -97,42 +100,122 @@ def tlog(tag: str, message: str):
     )
 
 
-def format_user(user: dict | None) -> str:
-    """Formats Telegram user dict for terminal output."""
+def format_user(user: types.User | None) -> str:
+    """Formats user details for terminal output."""
     if not user:
         return "Unknown User"
-    first = user.get("first_name") or ""
-    last = user.get("last_name") or ""
-    name = f"{first} {last}".strip() or "NoName"
-    uname = f"@{user['username']}" if user.get("username") else "no_username"
-    return f"{Colors.BOLD}{name}{Colors.RESET} ({uname} | ID: {Colors.CYAN}{user.get('id')}{Colors.RESET})"
+    name = user.full_name or "NoName"
+    uname = f"@{user.username}" if user.username else "no_username"
+    return f"{Colors.BOLD}{name}{Colors.RESET} ({uname} | ID: {Colors.CYAN}{user.id}{Colors.RESET})"
 
 
+def print_startup_banner(bot_info: types.User):
+    """Renders an informative startup dashboard in the terminal."""
+    abs_dl_dir = os.path.abspath(DOWNLOAD_DIR)
+    line = "─" * 68
+    print(f"\n{Colors.CYAN}╭{line}╮{Colors.RESET}")
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  🎵 {Colors.BOLD}{Colors.WHITE}TELEGRAM MUSIC BOT — MONITORING & DEBUG DASHBOARD{Colors.RESET}"
+        + " " * 14
+        + f"{Colors.CYAN}│{Colors.RESET}"
+    )
+    print(f"{Colors.CYAN}├{line}┤{Colors.RESET}")
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  🤖 {Colors.BOLD}Bot         :{Colors.RESET} {Colors.GREEN}{bot_info.full_name}{Colors.RESET} (@{bot_info.username}) [ID: {bot_info.id}]"
+    )
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  🌐 {Colors.BOLD}API / Server:{Colors.RESET} {Colors.YELLOW}http://localhost:{PORT}{Colors.RESET}"
+    )
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  📱 {Colors.BOLD}Mini App URL:{Colors.RESET} {Colors.MAGENTA}{WEBAPP_URL}{Colors.RESET}"
+    )
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  📄 {Colors.BOLD}Pagination  :{Colors.RESET} {ITEMS_PER_PAGE} tracks per page (max {MAX_SEARCH_RESULTS} results)"
+    )
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  🛡️ {Colors.BOLD}Admin Panel :{Colors.RESET} /admin (locked to ID {Colors.YELLOW}{ADMIN_ID}{Colors.RESET})"
+    )
+    print(
+        f"{Colors.CYAN}│{Colors.RESET}  📂 {Colors.BOLD}Downloads   :{Colors.RESET} {Colors.GRAY}{abs_dl_dir}{Colors.RESET}"
+    )
+    print(f"{Colors.CYAN}╰{line}╯{Colors.RESET}\n", flush=True)
+
+
+# Suppress verbose third-party logs so only clean debug output is shown
+logging.basicConfig(level=logging.WARNING, stream=sys.stdout)
+logging.getLogger("aiogram").setLevel(logging.WARNING)
+logging.getLogger("aiohttp").setLevel(logging.WARNING)
+
 # =====================================================================
-# 🔧 ENGINE ENVIRONMENT (Pure-HTTP + FFmpeg — Zero YouTube / Zero Node.js)
-# =====================================================================
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-
-def find_bin(*names: str) -> str | None:
-    for n in names:
-        p = shutil.which(n)
-        if p:
-            return p
-    return None
+SEARCH_CACHE = {}
 
 
-def find_ffmpeg() -> str | None:
-    p = find_bin("ffmpeg")
-    if p:
-        return p
+# =====================================================================
+# 🛡️ ADMIN DATABASE & ANALYTICS (LOCKED TO ADMIN_ID = 1190151831)
+# =====================================================================
+ADMIN_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_admin.sqlite3")
+ADMIN_STATE: dict = {"mode": None, "data": None}
+BROADCAST_RUNNING = False
+
+
+def init_admin_db():
+    with sqlite3.connect(ADMIN_DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT DEFAULT '',
+                first_name TEXT DEFAULT '',
+                last_name TEXT DEFAULT '',
+                first_seen REAL,
+                last_seen REAL,
+                searches_count INTEGER DEFAULT 0,
+                downloads_count INTEGER DEFAULT 0,
+                is_blocked INTEGER DEFAULT 0,
+                is_banned INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS download_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                artist TEXT,
+                title TEXT,
+                source TEXT,
+                created_at REAL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+            """
+        )
+
+
+def is_admin(user_or_id) -> bool:
+    if isinstance(user_or_id, types.User):
+        uid = user_or_id.id
+    elif isinstance(user_or_id, dict):
+        uid = user_or_id.get("id")
+    else:
+        uid = user_or_id
     try:
-        import imageio_ffmpeg
-
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return None
+        return int(uid) == ADMIN_ID
+    except (TypeError, ValueError):
+        return False
 
 
 def get_ram_mb() -> float | None:
@@ -146,272 +229,583 @@ def get_ram_mb() -> float | None:
     return None
 
 
-FFMPEG_PATH = find_ffmpeg()
-DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
-
-
-def print_startup_banner(bot_info: dict):
-    """Renders an informative startup dashboard in the terminal."""
-    abs_dl_dir = os.path.abspath(DOWNLOAD_DIR)
-    ff_str = "OK" if FFMPEG_PATH else "not found"
-    ram = get_ram_mb()
-    ram_str = f"{ram:.1f} MB" if ram is not None else "n/a"
-    full_name = f"{bot_info.get('first_name', '')} {bot_info.get('last_name', '')}".strip()
-    line = "─" * 68
-    print(f"\n{Colors.CYAN}╭{line}╮{Colors.RESET}")
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  🎵 {Colors.BOLD}{Colors.WHITE}TELEGRAM MUSIC BOT — MONITORING & DEBUG DASHBOARD{Colors.RESET}"
-        + " " * 14
-        + f"{Colors.CYAN}│{Colors.RESET}"
-    )
-    print(f"{Colors.CYAN}├{line}┤{Colors.RESET}")
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  🤖 {Colors.BOLD}Bot         :{Colors.RESET} {Colors.GREEN}{full_name}{Colors.RESET} (@{bot_info.get('username')}) [ID: {bot_info.get('id')}]"
-    )
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  🌐 {Colors.BOLD}API / Server:{Colors.RESET} {Colors.YELLOW}http://localhost:{PORT}{Colors.RESET}"
-    )
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  📱 {Colors.BOLD}Mini App URL:{Colors.RESET} {Colors.MAGENTA}{WEBAPP_URL}{Colors.RESET}"
-    )
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  📄 {Colors.BOLD}Pagination  :{Colors.RESET} {ITEMS_PER_PAGE} tracks per page (max {MAX_SEARCH_RESULTS} results)"
-    )
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  ⚙️ {Colors.BOLD}Engine      :{Colors.RESET} Pure-HTTP (iTunes + Deezer + SoundCloud + Audius) │ FFmpeg: {Colors.GREEN}{ff_str}{Colors.RESET}"
-    )
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  🧠 {Colors.BOLD}Memory      :{Colors.RESET} {Colors.GREEN}{ram_str} RSS{Colors.RESET} (Zero YouTube / Zero Cookies)"
-    )
-    print(
-        f"{Colors.CYAN}│{Colors.RESET}  📂 {Colors.BOLD}Downloads   :{Colors.RESET} {Colors.GRAY}{abs_dl_dir}{Colors.RESET}"
-    )
-    print(f"{Colors.CYAN}╰{line}╯{Colors.RESET}\n", flush=True)
-
-
-logging.basicConfig(level=logging.WARNING, stream=sys.stdout)
-logging.getLogger("aiohttp").setLevel(logging.WARNING)
-
-
-# =====================================================================
-# 🤖 ULTRA-LIGHTWEIGHT TELEGRAM BOT CLIENT (PURE AIOHTTP — SAVES 156 MB!)
-# =====================================================================
-class TgBot:
-    """Minimal async Telegram Bot API client over a shared aiohttp session (~30 MB RAM vs aiogram's 156 MB)."""
-
-    def __init__(self, token: str):
-        self.token = token
-        self.base_url = f"https://api.telegram.org/bot{token}"
-        self.session: aiohttp.ClientSession | None = None
-
-    async def start(self):
-        if self.session is None or self.session.closed:
-            connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300, family=socket.AF_INET)
-            self.session = aiohttp.ClientSession(
-                connector=connector,
-                headers={"User-Agent": USER_AGENT},
-            )
-
-    async def close(self):
-        if self.session and not self.session.closed:
-            await self.session.close()
-
-    async def call(self, method: str, payload: dict | None = None, timeout_sec: int = 30):
-        assert self.session is not None
-        url = f"{self.base_url}/{method}"
-        timeout = aiohttp.ClientTimeout(total=timeout_sec)
-        async with self.session.post(url, json=payload or {}, timeout=timeout) as resp:
-            data = await resp.json(content_type=None)
-            if not data.get("ok"):
-                raise RuntimeError(f"Telegram API {method} failed: {data.get('description') or resp.status}")
-            return data["result"]
-
-    async def get_me(self) -> dict:
-        return await self.call("getMe")
-
-    async def delete_webhook(self, drop_pending_updates: bool = True):
-        return await self.call("deleteWebhook", {"drop_pending_updates": drop_pending_updates})
-
-    async def get_updates(self, offset: int | None = None, timeout: int = 25) -> list[dict]:
-        payload: dict = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
-        if offset is not None:
-            payload["offset"] = offset
-        return await self.call("getUpdates", payload, timeout_sec=timeout + 15)
-
-    async def send_message(self, chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
-        payload: dict = {"chat_id": chat_id, "text": text}
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-        return await self.call("sendMessage", payload)
-
-    async def edit_message_text(self, chat_id: int, message_id: int, text: str, reply_markup: dict | None = None):
-        payload: dict = {"chat_id": chat_id, "message_id": message_id, "text": text}
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-        try:
-            return await self.call("editMessageText", payload)
-        except Exception as e:
-            if "message is not modified" not in str(e).lower():
-                raise
-
-    async def edit_message_reply_markup(self, chat_id: int, message_id: int, reply_markup: dict):
-        try:
-            return await self.call(
-                "editMessageReplyMarkup",
-                {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
-            )
-        except Exception as e:
-            if "message is not modified" not in str(e).lower():
-                raise
-
-    async def delete_message(self, chat_id: int, message_id: int):
-        try:
-            await self.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-        except Exception:
-            pass
-
-    async def answer_callback_query(self, callback_query_id: str, text: str | None = None, show_alert: bool = False):
-        payload: dict = {"callback_query_id": callback_query_id}
-        if text:
-            payload["text"] = text
-        if show_alert:
-            payload["show_alert"] = True
-        try:
-            await self.call("answerCallbackQuery", payload)
-        except Exception:
-            pass
-
-    async def send_audio_cached(self, chat_id: int, file_id: str) -> dict:
-        return await self.call("sendAudio", {"chat_id": chat_id, "audio": file_id}, timeout_sec=30)
-
-    async def send_audio_file(
-        self,
-        chat_id: int,
-        filepath: str,
-        filename: str,
-        performer: str,
-        title: str,
-        duration: int | None = None,
-        thumbnail_bytes: bytes | None = None,
-    ) -> dict:
-        """Streams audio file directly from disk to Telegram (does not load file into RAM)."""
-        assert self.session is not None
-        url = f"{self.base_url}/sendAudio"
-        form = aiohttp.FormData()
-        form.add_field("chat_id", str(chat_id))
-        form.add_field("performer", performer)
-        form.add_field("title", title)
-        if duration:
-            form.add_field("duration", str(int(duration)))
-        if thumbnail_bytes:
-            form.add_field("thumbnail", thumbnail_bytes, filename="cover.jpg", content_type="image/jpeg")
-
-        ext = os.path.splitext(filename)[1].lower()
-        ctype = "audio/mpeg" if ext == ".mp3" else "audio/mp4"
-        f_handle = open(filepath, "rb")
-        try:
-            form.add_field("audio", f_handle, filename=filename, content_type=ctype)
-            timeout = aiohttp.ClientTimeout(total=180)
-            async with self.session.post(url, data=form, timeout=timeout) as resp:
-                data = await resp.json(content_type=None)
-                if not data.get("ok"):
-                    raise RuntimeError(f"Telegram sendAudio failed: {data.get('description') or resp.status}")
-                return data["result"]
-        finally:
-            f_handle.close()
-
-
-bot = TgBot(token=BOT_TOKEN)
-SEARCH_CACHE: dict[str, dict] = {}
-AUDIUS_HOST_CACHE: dict = {"host": "https://discoveryprovider.audius.co", "ts": 0.0}
-
-
-# =====================================================================
-# ⚡ TELEGRAM FILE_ID CACHE (SQLite — Zero MP3 stored on disk)
-# =====================================================================
-CACHE_DB_PATH = os.path.join(DOWNLOAD_DIR, ".file_cache.sqlite3")
-
-
-def init_file_cache():
-    if not ENABLE_FILE_CACHE:
-        return
-    with sqlite3.connect(CACHE_DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS file_cache (
-                cache_key TEXT PRIMARY KEY,
-                file_id TEXT NOT NULL,
-                artist TEXT,
-                title TEXT,
-                duration INTEGER,
-                created_at REAL
-            )
-            """
-        )
-
-
-def normalize_accents(text: str) -> str:
-    """Strips Latin diacritics (Sofía -> sofia, Beyoncé -> beyonce) while keeping Cyrillic (ї, й, є, ґ, ё) intact."""
-    out: list[str] = []
-    for ch in (text or ""):
-        o = ord(ch)
-        if o < 128 or (0x0400 <= o <= 0x04FF):
-            out.append(ch)
-        else:
-            decomp = unicodedata.normalize("NFKD", ch)
-            out.append("".join(c for c in decomp if unicodedata.category(c) != "Mn"))
-    return "".join(out).lower()
-
-
-def make_track_cache_key(artist: str, title: str) -> str | None:
-    norm = re.sub(r"[^a-z0-9а-яёіїєґ]+", " ", normalize_accents(f"{artist} {title}")).strip()
-    return f"track:{norm}" if len(norm) >= 4 else None
-
-
-def get_cached_file_id(*keys: str | None) -> dict | None:
-    if not ENABLE_FILE_CACHE:
-        return None
-    valid = [k for k in keys if k]
-    if not valid:
-        return None
+def get_setting(key: str, default: str = "") -> str:
     try:
-        with sqlite3.connect(CACHE_DB_PATH) as conn:
-            for k in valid:
-                row = conn.execute(
-                    "SELECT file_id, artist, title, duration FROM file_cache WHERE cache_key = ?",
-                    (k,),
-                ).fetchone()
-                if row:
-                    return {"file_id": row[0], "artist": row[1], "title": row[2], "duration": row[3]}
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+            return row[0] if row is not None else default
+    except Exception:
+        return default
+
+
+def set_setting(key: str, value: str):
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            conn.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)", (key, value))
     except Exception:
         pass
-    return None
 
 
-def save_cached_file_id(keys: list[str | None], file_id: str | None, artist: str, title: str, duration: int | None):
-    if not ENABLE_FILE_CACHE or not file_id:
-        return
-    valid = [k for k in keys if k]
-    if not valid:
+def is_maintenance_mode() -> bool:
+    return get_setting("maintenance", "0") == "1"
+
+
+def touch_user(user: types.User | None, user_id_fallback: int | None = None):
+    uid = user.id if isinstance(user, types.User) else user_id_fallback
+    if not uid:
         return
     try:
+        uid = int(uid)
         now = time.time()
-        with sqlite3.connect(CACHE_DB_PATH) as conn:
-            for k in valid:
+        uname = (user.username or "") if isinstance(user, types.User) else ""
+        fname = (user.first_name or "") if isinstance(user, types.User) else ""
+        lname = (user.last_name or "") if isinstance(user, types.User) else ""
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            row = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (uid,)).fetchone()
+            if row:
+                if isinstance(user, types.User):
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET username = ?, first_name = ?, last_name = ?, last_seen = ?, is_blocked = 0
+                        WHERE user_id = ?
+                        """,
+                        (uname, fname, lname, now, uid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE users SET last_seen = ?, is_blocked = 0 WHERE user_id = ?",
+                        (now, uid),
+                    )
+            else:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO file_cache (cache_key, file_id, artist, title, duration, created_at)
+                    INSERT INTO users (user_id, username, first_name, last_name, first_seen, last_seen)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (k, file_id, artist, title, duration, now),
+                    (uid, uname, fname, lname, now, now),
                 )
     except Exception:
         pass
 
 
-# =====================================================================
-# 🧹 HELPERS & TEXT NORMALIZATION
-# =====================================================================
+def increment_user_searches(user_id: int | None):
+    if not user_id:
+        return
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            conn.execute(
+                "UPDATE users SET searches_count = searches_count + 1, last_seen = ? WHERE user_id = ?",
+                (time.time(), int(user_id)),
+            )
+    except Exception:
+        pass
+
+
+def record_download(user_id: int | None, artist: str, title: str, source: str):
+    if not user_id:
+        return
+    try:
+        now = time.time()
+        uid = int(user_id)
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            conn.execute(
+                "UPDATE users SET downloads_count = downloads_count + 1, last_seen = ? WHERE user_id = ?",
+                (now, uid),
+            )
+            conn.execute(
+                "INSERT INTO download_logs (user_id, artist, title, source, created_at) VALUES (?, ?, ?, ?, ?)",
+                (uid, artist or "Unknown", title or "Track", source or "Direct", now),
+            )
+    except Exception:
+        pass
+
+
+def mark_user_blocked(user_id: int, blocked: bool = True):
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            conn.execute("UPDATE users SET is_blocked = ? WHERE user_id = ?", (1 if blocked else 0, int(user_id)))
+    except Exception:
+        pass
+
+
+def is_user_banned(user_id: int | None) -> bool:
+    if not user_id or is_admin(user_id):
+        return False
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            row = conn.execute("SELECT is_banned FROM users WHERE user_id = ?", (int(user_id),)).fetchone()
+            return bool(row and row[0])
+    except Exception:
+        return False
+
+
+def toggle_user_ban(target_uid: int) -> tuple[bool, str]:
+    if target_uid == ADMIN_ID:
+        return False, "Не можна забанити самого себе."
+    try:
+        now = time.time()
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT is_banned, first_name, username FROM users WHERE user_id = ?", (target_uid,)
+            ).fetchone()
+            if row:
+                new_state = 0 if row[0] else 1
+                conn.execute("UPDATE users SET is_banned = ? WHERE user_id = ?", (new_state, target_uid))
+                label = row[1] or (f"@{row[2]}" if row[2] else str(target_uid))
+                action = "забанено 🚫" if new_state else "розбанено ✅"
+                return True, f"Користувача <b>{html.escape(label)}</b> (<code>{target_uid}</code>) {action}."
+            conn.execute(
+                "INSERT INTO users (user_id, first_seen, last_seen, is_banned) VALUES (?, ?, ?, 1)",
+                (target_uid, now, now),
+            )
+            return True, f"Користувача <code>{target_uid}</code> додано до бази та забанено 🚫."
+    except Exception as e:
+        return False, f"Помилка БД: {html.escape(str(e))}"
+
+
+def get_admin_stats() -> dict:
+    now = time.time()
+    day_ago = now - 86400
+    week_ago = now - 7 * 86400
+    stats = {
+        "total_users": 0,
+        "active_users": 0,
+        "blocked_users": 0,
+        "banned_users": 0,
+        "new_24h": 0,
+        "new_7d": 0,
+        "seen_24h": 0,
+        "seen_7d": 0,
+        "total_searches": 0,
+        "total_downloads": 0,
+        "dl_24h": 0,
+        "dl_7d": 0,
+        "sources": {},
+    }
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            stats["total_users"] = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            stats["blocked_users"] = conn.execute("SELECT COUNT(*) FROM users WHERE is_blocked = 1").fetchone()[0]
+            stats["banned_users"] = conn.execute("SELECT COUNT(*) FROM users WHERE is_banned = 1").fetchone()[0]
+            stats["active_users"] = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE is_blocked = 0 AND is_banned = 0"
+            ).fetchone()[0]
+            stats["new_24h"] = conn.execute("SELECT COUNT(*) FROM users WHERE first_seen >= ?", (day_ago,)).fetchone()[0]
+            stats["new_7d"] = conn.execute("SELECT COUNT(*) FROM users WHERE first_seen >= ?", (week_ago,)).fetchone()[0]
+            stats["seen_24h"] = conn.execute("SELECT COUNT(*) FROM users WHERE last_seen >= ?", (day_ago,)).fetchone()[0]
+            stats["seen_7d"] = conn.execute("SELECT COUNT(*) FROM users WHERE last_seen >= ?", (week_ago,)).fetchone()[0]
+            sums = conn.execute(
+                "SELECT COALESCE(SUM(searches_count), 0), COALESCE(SUM(downloads_count), 0) FROM users"
+            ).fetchone()
+            stats["total_searches"] = int(sums[0] or 0)
+            stats["total_downloads"] = int(sums[1] or 0)
+            stats["dl_24h"] = conn.execute(
+                "SELECT COUNT(*) FROM download_logs WHERE created_at >= ?", (day_ago,)
+            ).fetchone()[0]
+            stats["dl_7d"] = conn.execute(
+                "SELECT COUNT(*) FROM download_logs WHERE created_at >= ?", (week_ago,)
+            ).fetchone()[0]
+            for src, cnt in conn.execute(
+                "SELECT COALESCE(source, 'Direct'), COUNT(*) FROM download_logs GROUP BY source ORDER BY COUNT(*) DESC"
+            ).fetchall():
+                stats["sources"][src] = cnt
+    except Exception:
+        pass
+    return stats
+
+
+def get_broadcast_recipients() -> list[int]:
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM users WHERE is_blocked = 0 AND is_banned = 0 ORDER BY last_seen DESC"
+            ).fetchall()
+            return [int(r[0]) for r in rows]
+    except Exception:
+        return []
+
+
+def export_users_json_bytes() -> tuple[bytes, int]:
+    users_list = []
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM users ORDER BY last_seen DESC").fetchall()
+            users_list = [dict(r) for r in rows]
+    except Exception:
+        pass
+    payload = {
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+        "count": len(users_list),
+        "users": users_list,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), len(users_list)
+
+
+def import_users_json_bytes(raw: bytes) -> int:
+    data = json.loads(raw.decode("utf-8"))
+    users_list = data.get("users") if isinstance(data, dict) else data
+    if not isinstance(users_list, list):
+        raise ValueError("Неправильний формат JSON (очікується масив users).")
+    imported = 0
+    now = time.time()
+    with sqlite3.connect(ADMIN_DB_PATH) as conn:
+        for u in users_list:
+            if not isinstance(u, dict) or not u.get("user_id"):
+                continue
+            uid = int(u["user_id"])
+            conn.execute(
+                """
+                INSERT INTO users (
+                    user_id, username, first_name, last_name, first_seen, last_seen,
+                    searches_count, downloads_count, is_blocked, is_banned
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = COALESCE(NULLIF(excluded.username, ''), users.username),
+                    first_name = COALESCE(NULLIF(excluded.first_name, ''), users.first_name),
+                    last_name = COALESCE(NULLIF(excluded.last_name, ''), users.last_name),
+                    searches_count = MAX(users.searches_count, excluded.searches_count),
+                    downloads_count = MAX(users.downloads_count, excluded.downloads_count),
+                    is_banned = excluded.is_banned
+                """,
+                (
+                    uid,
+                    str(u.get("username") or ""),
+                    str(u.get("first_name") or ""),
+                    str(u.get("last_name") or ""),
+                    float(u.get("first_seen") or now),
+                    float(u.get("last_seen") or now),
+                    int(u.get("searches_count") or 0),
+                    int(u.get("downloads_count") or 0),
+                    int(u.get("is_blocked") or 0),
+                    int(u.get("is_banned") or 0),
+                ),
+            )
+            imported += 1
+    return imported
+
+
+def _format_uptime() -> str:
+    sec = int(max(0, time.time() - BOT_STARTED_AT))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days:
+        return f"{days}д {hours}г {mins}хв"
+    if hours:
+        return f"{hours}г {mins}хв"
+    return f"{mins}хв {secs}с"
+
+
+def _fmt_time_ago(ts: float | None) -> str:
+    if not ts:
+        return "—"
+    diff = int(max(0, time.time() - ts))
+    if diff < 60:
+        return f"{diff}с тому"
+    if diff < 3600:
+        return f"{diff // 60}хв тому"
+    if diff < 86400:
+        return f"{diff // 3600}г тому"
+    return f"{diff // 86400}д тому"
+
+
+def build_admin_home() -> tuple[str, InlineKeyboardMarkup]:
+    st = get_admin_stats()
+    maint = is_maintenance_mode()
+    ram = get_ram_mb()
+    ram_str = f"{ram:.1f} MB" if ram is not None else "n/a"
+    maint_label = "🔴 УВІМКНЕНО" if maint else "🟢 ВИМКНЕНО"
+    bcast_note = "\n⏳ <i>Зараз триває розсилка...</i>" if BROADCAST_RUNNING else ""
+
+    text = (
+        f"🛡️ <b>АДМІН-ПАНЕЛЬ БОТА</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👥 <b>Користувачі:</b> {st['total_users']} "
+        f"(🟢 {st['active_users']} актив. │ 🔕 {st['blocked_users']} блок. │ 🚫 {st['banned_users']} бан)\n"
+        f"🔥 <b>Активність:</b> {st['seen_24h']} за 24г │ {st['seen_7d']} за 7д\n"
+        f"🆕 <b>Нових:</b> +{st['new_24h']} за 24г │ +{st['new_7d']} за 7д\n"
+        f"🔎 <b>Пошуків:</b> {st['total_searches']} │ ⬇️ <b>Скачувань:</b> {st['total_downloads']} (сьогодні: {st['dl_24h']})\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🧠 <b>RAM:</b> {ram_str} │ ⏱ <b>Аптайм:</b> {_format_uptime()}\n"
+        f"🛠 <b>Тех. перерва:</b> {maint_label}{bcast_note}"
+    )
+
+    maint_btn = "🛠 Тех. перерва: УВІМК 🔴" if maint else "🛠 Тех. перерва: ВИМК 🟢"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📢 Розсилка", callback_data="adm:broadcast"),
+                InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"),
+            ],
+            [
+                InlineKeyboardButton(text="👥 Користувачі", callback_data="adm:users:0"),
+                InlineKeyboardButton(text="🏆 Топ треків / юзерів", callback_data="adm:top"),
+            ],
+            [
+                InlineKeyboardButton(text="🚫 Бан / Розбан", callback_data="adm:ban_menu"),
+                InlineKeyboardButton(text=maint_btn, callback_data="adm:toggle_maint"),
+            ],
+            [
+                InlineKeyboardButton(text="💾 Бекап / Імпорт", callback_data="adm:backup_menu"),
+                InlineKeyboardButton(text="🔄 Оновити панель", callback_data="adm:home"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+def build_admin_stats() -> tuple[str, InlineKeyboardMarkup]:
+    st = get_admin_stats()
+    sources = st["sources"]
+    src_lines = "\n".join(f"  • <b>{html.escape(k)}:</b> {v}" for k, v in sources.items()) or "  • ще немає даних"
+    ram = get_ram_mb()
+    ram_str = f"{ram:.1f} MB" if ram is not None else "n/a"
+
+    text = (
+        f"📊 <b>ДЕТАЛЬНА СТАТИСТИКА</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👥 <b>Аудиторія:</b>\n"
+        f"  • Всього в базі: <b>{st['total_users']}</b>\n"
+        f"  • Доступні для розсилки: <b>{st['active_users']}</b>\n"
+        f"  • Заблокували бота: <b>{st['blocked_users']}</b>\n"
+        f"  • Забанені адміном: <b>{st['banned_users']}</b>\n"
+        f"  • Нові за 24г / 7д: <b>+{st['new_24h']}</b> / <b>+{st['new_7d']}</b>\n"
+        f"  • Активні за 24г / 7д: <b>{st['seen_24h']}</b> / <b>{st['seen_7d']}</b>\n\n"
+        f"🎵 <b>Використання:</b>\n"
+        f"  • Пошуків усього: <b>{st['total_searches']}</b>\n"
+        f"  • Скачувань (24г / 7д / всього): <b>{st['dl_24h']}</b> / <b>{st['dl_7d']}</b> / <b>{st['total_downloads']}</b>\n\n"
+        f"🌐 <b>Джерела скачувань:</b>\n{src_lines}\n\n"
+        f"⚙️ <b>Сервер:</b> RAM {ram_str} │ Аптайм {_format_uptime()}"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔄 Оновити", callback_data="adm:stats"),
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:home"),
+            ]
+        ]
+    )
+    return text, kb
+
+
+def build_admin_top() -> tuple[str, InlineKeyboardMarkup]:
+    top_tracks = []
+    top_users = []
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            top_tracks = conn.execute(
+                """
+                SELECT artist, title, COUNT(*) AS cnt
+                FROM download_logs
+                GROUP BY LOWER(artist), LOWER(title)
+                ORDER BY cnt DESC
+                LIMIT 10
+                """
+            ).fetchall()
+            top_users = conn.execute(
+                """
+                SELECT user_id, first_name, username, downloads_count, searches_count
+                FROM users
+                ORDER BY downloads_count DESC, searches_count DESC
+                LIMIT 10
+                """
+            ).fetchall()
+    except Exception:
+        pass
+
+    t_lines = [
+        f"{i}. <b>{html.escape(art or 'Unknown')}</b> — {html.escape(tit or 'Track')} (×{cnt})"
+        for i, (art, tit, cnt) in enumerate(top_tracks, 1)
+    ]
+    u_lines = []
+    for i, (uid, fname, uname, dls, srch) in enumerate(top_users, 1):
+        label = html.escape(fname or "NoName")
+        at = f" @{html.escape(uname)}" if uname else ""
+        u_lines.append(f"{i}. <b>{label}</b>{at} (<code>{uid}</code>) — ⬇️ {dls} │ 🔎 {srch}")
+
+    text = (
+        f"🏆 <b>ТОП-10 ТРЕКІВ</b>\n"
+        + ("\n".join(t_lines) if t_lines else "<i>Поки що немає скачувань.</i>")
+        + "\n\n👑 <b>ТОП-10 КОРИСТУВАЧІВ</b>\n"
+        + ("\n".join(u_lines) if u_lines else "<i>Поки що немає користувачів.</i>")
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔄 Оновити", callback_data="adm:top"),
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:home"),
+            ]
+        ]
+    )
+    return text, kb
+
+
+def build_admin_users_page(page: int) -> tuple[str, InlineKeyboardMarkup]:
+    per_page = 10
+    total = 0
+    rows = []
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            total_pages = max(1, (total + per_page - 1) // per_page)
+            page = max(0, min(page, total_pages - 1))
+            rows = conn.execute(
+                """
+                SELECT user_id, first_name, last_name, username, downloads_count, searches_count,
+                       last_seen, is_blocked, is_banned
+                FROM users
+                ORDER BY last_seen DESC
+                LIMIT ? OFFSET ?
+                """,
+                (per_page, page * per_page),
+            ).fetchall()
+    except Exception:
+        total_pages = 1
+        page = 0
+
+    lines = []
+    for idx, (uid, fname, lname, uname, dls, srch, last_seen, blocked, banned) in enumerate(
+        rows, start=page * per_page + 1
+    ):
+        status = "🚫" if banned else ("🔕" if blocked else "🟢")
+        full = f"{fname or ''} {lname or ''}".strip() or "NoName"
+        at = f" @{html.escape(uname)}" if uname else ""
+        lines.append(
+            f"{idx}. {status} <b>{html.escape(full)}</b>{at}\n"
+            f"    ID: <code>{uid}</code> │ ⬇️ {dls} │ 🔎 {srch} │ {_fmt_time_ago(last_seen)}"
+        )
+
+    text = (
+        f"👥 <b>КОРИСТУВАЧІ ({total}) — стор. {page + 1}/{total_pages}</b>\n"
+        f"<i>🟢 активний │ 🔕 заблокував бота │ 🚫 забанений</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        + ("\n".join(lines) if lines else "<i>Список порожній.</i>")
+    )
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"adm:users:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data="noop"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"adm:users:{page + 1}"))
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            nav,
+            [InlineKeyboardButton(text="⬅️ В адмін-панель", callback_data="adm:home")],
+        ]
+    )
+    return text, kb
+
+
+def build_admin_ban_menu() -> tuple[str, InlineKeyboardMarkup]:
+    banned = []
+    try:
+        with sqlite3.connect(ADMIN_DB_PATH) as conn:
+            banned = conn.execute(
+                "SELECT user_id, first_name, username FROM users WHERE is_banned = 1 ORDER BY last_seen DESC LIMIT 20"
+            ).fetchall()
+    except Exception:
+        pass
+
+    lines = []
+    for uid, fname, uname in banned:
+        label = html.escape(fname or "NoName")
+        at = f" (@{html.escape(uname)})" if uname else ""
+        lines.append(f"• <code>{uid}</code> — {label}{at}")
+
+    text = (
+        f"🚫 <b>КЕРУВАННЯ БАНАМИ</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"Забанені користувачі ({len(banned)}):\n"
+        + ("\n".join(lines) if lines else "<i>Забанених немає.</i>")
+        + "\n\nНадішли числовий <b>User ID</b> у чат, щоб <b>забанити</b> або <b>розбанити</b> користувача:"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Скасувати / Назад", callback_data="adm:cancel")]]
+    )
+    return text, kb
+
+
+async def run_broadcast(admin_chat_id: int, from_chat_id: int, message_id: int, status_msg_id: int):
+    global BROADCAST_RUNNING
+    BROADCAST_RUNNING = True
+    recipients = get_broadcast_recipients()
+    total = len(recipients)
+    sent = 0
+    blocked = 0
+    failed = 0
+    t0 = time.perf_counter()
+
+    tlog("ADMIN", f"Broadcast started to {total} active users")
+    try:
+        for idx, uid in enumerate(recipients, start=1):
+            try:
+                await bot.copy_message(chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
+                sent += 1
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                try:
+                    await bot.copy_message(chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
+                    sent += 1
+                except Exception:
+                    failed += 1
+            except TelegramForbiddenError:
+                mark_user_blocked(uid, True)
+                blocked += 1
+            except TelegramBadRequest as e:
+                desc = str(e).lower()
+                if "chat not found" in desc or "user is deactivated" in desc or "blocked" in desc:
+                    mark_user_blocked(uid, True)
+                    blocked += 1
+                else:
+                    failed += 1
+            except Exception:
+                failed += 1
+
+            await asyncio.sleep(0.05)
+
+            if idx % 20 == 0 or idx == total:
+                try:
+                    await bot.edit_message_text(
+                        chat_id=admin_chat_id,
+                        message_id=status_msg_id,
+                        text=(
+                            f"📢 <b>Розсилка триває...</b> ({idx}/{total})\n"
+                            f"✅ Доставлено: {sent} │ 🔕 Заблокували: {blocked} │ ❌ Помилки: {failed}"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+        elapsed = time.perf_counter() - t0
+        tlog("ADMIN", f"Broadcast finished in {elapsed:.1f}s: sent={sent}, blocked={blocked}, failed={failed}")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="⬅️ В адмін-панель", callback_data="adm:home")]]
+        )
+        await bot.edit_message_text(
+            chat_id=admin_chat_id,
+            message_id=status_msg_id,
+            text=(
+                f"✅ <b>РОЗСИЛКУ ЗАВЕРШЕНО!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"👥 Всього цілей: <b>{total}</b>\n"
+                f"✅ Доставлено: <b>{sent}</b>\n"
+                f"🔕 Заблокували бота: <b>{blocked}</b>\n"
+                f"❌ Інші помилки: <b>{failed}</b>\n"
+                f"⏱ Час: <b>{elapsed:.1f} с</b>"
+            ),
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    finally:
+        BROADCAST_RUNNING = False
+
+
 def cleanup_cache():
     now = time.time()
     expired = [k for k, v in SEARCH_CACHE.items() if now - v["created"] > 3600]
@@ -447,17 +841,15 @@ def extract_artist_and_title(info: dict, fallback_query: str = "") -> tuple[str,
     raw_track = (info.get("track") or "").strip()
 
     raw_artist = re.sub(r"\s*-\s*Topic$", "", raw_artist, flags=re.IGNORECASE).strip()
-    if raw_artist.lower() in {"release", "various artists", "topic", "music", "unknown", "auto-generated by youtube"}:
-        raw_artist = "Unknown Artist"
 
     clean_title = re.sub(
-        r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyrics?|audio|hd|hq|4k|prod\.?[^\)\]]*)[\)\]]",
+        r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video)|lyrics?|hd|hq|4k|prod\.?[^\)\]]*)[\)\]]",
         "",
         raw_title,
         flags=re.IGNORECASE,
     ).strip()
 
-    if raw_track and info.get("artist") and raw_artist != "Unknown Artist":
+    if raw_track and info.get("artist"):
         return raw_artist, raw_track
 
     for sep in [" - ", " – ", " — ", " ~ "]:
@@ -470,249 +862,53 @@ def extract_artist_and_title(info: dict, fallback_query: str = "") -> tuple[str,
     return raw_artist, clean_title
 
 
-def tokenize(text: str) -> set[str]:
-    stop = {"the", "feat", "ft", "featuring", "official", "audio", "video", "lyrics", "music", "topic", "prod", "by", "and"}
-    norm = normalize_accents(text)
-    words = re.findall(r"[a-z0-9а-яёіїєґ]{2,}", norm)
-    tokens = {w for w in words if w not in stop}
-    if not tokens:
-        tokens = set(re.findall(r"[a-z0-9а-яёіїєґ]+", norm))
-    return tokens
-
-
-_CYR_TO_LAT = str.maketrans({
-    "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ye", "ё": "e",
-    "ж": "zh", "з": "z", "и": "y", "і": "i", "ї": "yi", "й": "y", "к": "k", "л": "l", "м": "m",
-    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh",
-    "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
-})
-
-
-def cyrillic_to_latin(text: str) -> str:
-    return normalize_accents(text).translate(_CYR_TO_LAT)
-
-
-def token_match_ratio(need_tokens: set[str], cand_text: str) -> float:
-    """Computes token overlap, handling Latin accents, Cyrillic->Latin transliteration, and glued words."""
-    if not need_tokens:
-        return 1.0
-    cand_tokens = tokenize(cand_text)
-    cand_compact = re.sub(r"[^a-z0-9а-яёіїєґ]+", "", normalize_accents(cand_text))
-    cand_lat = cyrillic_to_latin(cand_text)
-    cand_tokens_lat = set(re.findall(r"[a-z0-9]{2,}", cand_lat))
-    cand_compact_lat = re.sub(r"[^a-z0-9]+", "", cand_lat)
-    hits = 0
-    for tok in need_tokens:
-        if tok in cand_tokens or (len(tok) >= 4 and tok in cand_compact):
-            hits += 1
-        else:
-            lat_tok = tok.translate(_CYR_TO_LAT)
-            if lat_tok and (lat_tok in cand_tokens_lat or (len(lat_tok) >= 4 and lat_tok in cand_compact_lat)):
-                hits += 1
-    return hits / len(need_tokens)
-
-
-# =====================================================================
-# 🎨 OFFICIAL STUDIO METADATA (ITUNES + DEEZER) & MUTAGEN TAGGING
-# =====================================================================
-ITUNES_BAD_WORDS = (
-    "cover",
-    "tribute",
-    "karaoke",
-    "instrumental",
-    "made famous",
-    "lullaby",
-    "remix",
-    "piano version",
-    "sped up",
-    "speed up",
-    "8-bit",
-    "16-bit",
-    "emulation",
-    "live in ",
-    "live at ",
-    "live from ",
-    "(live",
-    "originally performed",
-)
-
-
-def _match_official_item(
-    cand_artist: str,
-    cand_title: str,
-    cand_album: str,
-    q_low: str,
-    want_artist_tokens: set[str],
-    distinct_title_tokens: set[str],
-    query_tokens: set[str],
-) -> int | None:
-    """Validates a catalog item against requested artist & title; returns score or None."""
-    combined = normalize_accents(f"{cand_artist} {cand_title} {cand_album}")
-    if any(w in combined and w not in q_low for w in ITUNES_BAD_WORDS):
-        return None
-
-    if want_artist_tokens:
-        a_ratio = token_match_ratio(want_artist_tokens, cand_artist)
-        if a_ratio < 0.65:
-            return None
-    elif query_tokens:
-        if token_match_ratio(query_tokens, f"{cand_artist} {cand_title}") < 0.75:
-            return None
-        a_ratio = 0.8
-    else:
-        a_ratio = 0.5
-
-    t_ratio = token_match_ratio(distinct_title_tokens, cand_title) if distinct_title_tokens else 0.5
-    if t_ratio < 0.65:
-        return None
-
-    return int(a_ratio * 50 + t_ratio * 50)
-
-
 async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
-    """Fetches verified official studio metadata (Artist, Title, Album, Duration, 300x300 Cover) from iTunes."""
+    """Fetches official metadata (Artist, Title, Album, and Cover Art) from the iTunes API."""
     search_term = f"{artist} {title}".strip() if artist != "Unknown Artist" else (fallback_query or title)
-    url = f"https://itunes.apple.com/search?term={quote(search_term)}&entity=song&limit=10"
-    q_low = normalize_accents(f"{artist} {title} {fallback_query}")
-    want_artist_tokens = tokenize(artist) if artist and artist != "Unknown Artist" else set()
-    want_title_tokens = tokenize(title) if title and title != "Unknown Track" else tokenize(fallback_query)
-    distinct_title_tokens = (want_title_tokens - want_artist_tokens) or want_title_tokens
-    query_tokens = tokenize(fallback_query)
+    url = f"https://itunes.apple.com/search?term={quote(search_term)}&entity=song&limit=1"
 
     try:
-        assert bot.session is not None
-        timeout = aiohttp.ClientTimeout(total=3.5)
-        async with bot.session.get(url, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = await resp.json(content_type=None)
-                results = data.get("results") or []
-                best_item = None
-                best_score = -999
-                for item in results:
-                    it_artist = (item.get("artistName") or "").strip()
-                    it_title = (item.get("trackName") or "").strip()
-                    it_album = (item.get("collectionName") or "").strip()
-                    sc = _match_official_item(
-                        it_artist, it_title, it_album, q_low, want_artist_tokens, distinct_title_tokens, query_tokens
-                    )
-                    if sc is not None and sc > best_score:
-                        best_score = sc
-                        best_item = item
-
-                if best_item:
-                    artwork = best_item.get("artworkUrl100", "")
-                    cover_url = artwork.replace("100x100bb", "300x300bb") if artwork else ""
-                    dur_ms = best_item.get("trackTimeMillis")
-                    return {
-                        "found": True,
-                        "score": best_score,
-                        "source": "iTunes",
-                        "artist": best_item.get("artistName") or artist,
-                        "title": best_item.get("trackName") or title,
-                        "album": best_item.get("collectionName") or "",
-                        "duration": round(dur_ms / 1000) if dur_ms else None,
-                        "cover_url": cover_url,
-                    }
+        timeout = aiohttp.ClientTimeout(total=5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    results = data.get("results") or []
+                    if results:
+                        item = results[0]
+                        artwork = item.get("artworkUrl100", "")
+                        cover_url = artwork.replace("100x100bb", "300x300bb") if artwork else ""
+                        return {
+                            "found": True,
+                            "artist": item.get("artistName") or artist,
+                            "title": item.get("trackName") or title,
+                            "album": item.get("collectionName") or "",
+                            "cover_url": cover_url,
+                        }
     except Exception as e:
-        tlog("WARN", f"iTunes API lookup failed: {type(e).__name__}: {e}")
+        tlog("WARN", f"iTunes API lookup failed: {e}")
 
-    return {"found": False, "score": 0, "source": "", "artist": artist, "title": title, "album": "", "duration": None, "cover_url": ""}
-
-
-async def fetch_deezer_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
-    """Fetches verified official studio metadata (Artist, Title, Album, Duration, 250x250 Cover) from Deezer."""
-    search_term = f"{artist} {title}".strip() if artist != "Unknown Artist" else (fallback_query or title)
-    url = f"https://api.deezer.com/search?q={quote(search_term)}&limit=10"
-    q_low = normalize_accents(f"{artist} {title} {fallback_query}")
-    want_artist_tokens = tokenize(artist) if artist and artist != "Unknown Artist" else set()
-    want_title_tokens = tokenize(title) if title and title != "Unknown Track" else tokenize(fallback_query)
-    distinct_title_tokens = (want_title_tokens - want_artist_tokens) or want_title_tokens
-    query_tokens = tokenize(fallback_query)
-
-    try:
-        assert bot.session is not None
-        timeout = aiohttp.ClientTimeout(total=3.5)
-        async with bot.session.get(url, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = await resp.json(content_type=None)
-                results = data.get("data") or []
-                best_item = None
-                best_score = -999
-                for item in results:
-                    dz_artist = ((item.get("artist") or {}).get("name") or "").strip()
-                    dz_title = (item.get("title") or "").strip()
-                    dz_album = ((item.get("album") or {}).get("title") or "").strip()
-                    sc = _match_official_item(
-                        dz_artist, dz_title, dz_album, q_low, want_artist_tokens, distinct_title_tokens, query_tokens
-                    )
-                    if sc is not None and sc > best_score:
-                        best_score = sc
-                        best_item = item
-
-                if best_item:
-                    alb = best_item.get("album") or {}
-                    cover_url = alb.get("cover_medium") or alb.get("cover_big") or alb.get("cover") or ""
-                    dur = best_item.get("duration")
-                    return {
-                        "found": True,
-                        "score": best_score,
-                        "source": "Deezer",
-                        "artist": (best_item.get("artist") or {}).get("name") or artist,
-                        "title": best_item.get("title") or title,
-                        "album": alb.get("title") or "",
-                        "duration": int(dur) if dur else None,
-                        "cover_url": cover_url,
-                    }
-    except Exception as e:
-        tlog("WARN", f"Deezer API lookup failed: {type(e).__name__}: {e}")
-
-    return {"found": False, "score": 0, "source": "", "artist": artist, "title": title, "album": "", "duration": None, "cover_url": ""}
-
-
-async def fetch_official_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
-    """Runs iTunes and Deezer in parallel (~0.2s) and returns the best verified studio match."""
-    it_meta, dz_meta = await asyncio.gather(
-        fetch_itunes_metadata(artist, title, fallback_query),
-        fetch_deezer_metadata(artist, title, fallback_query),
-    )
-    if it_meta["found"] and dz_meta["found"]:
-        # Prefer higher score; on tie prefer iTunes (300x300 cover + album tags)
-        return it_meta if it_meta["score"] >= dz_meta["score"] else dz_meta
-    if it_meta["found"]:
-        return it_meta
-    if dz_meta["found"]:
-        return dz_meta
-    return it_meta
+    return {"found": False, "artist": artist, "title": title, "album": "", "cover_url": ""}
 
 
 async def download_image_bytes(url: str) -> bytes | None:
+    """Downloads cover image into memory as bytes."""
     if not url:
         return None
     try:
-        assert bot.session is not None
-        timeout = aiohttp.ClientTimeout(total=5)
-        async with bot.session.get(url, timeout=timeout) as resp:
-            if resp.status == 200:
-                return await resp.read()
+        timeout = aiohttp.ClientTimeout(total=6)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    return await resp.read()
     except Exception as e:
-        tlog("WARN", f"Failed to download cover image ({url[:40]}...): {type(e).__name__}: {e}")
-    return None
-
-
-def detect_cover_format(cover_bytes: bytes | None) -> tuple[str, int] | None:
-    if not cover_bytes or len(cover_bytes) < 8:
-        return None
-    if cover_bytes[:2] == b"\xff\xd8":
-        return ("image/jpeg", MP4Cover.FORMAT_JPEG)
-    if cover_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-        return ("image/png", MP4Cover.FORMAT_PNG)
+        tlog("WARN", f"Failed to download cover image ({url[:40]}...): {e}")
     return None
 
 
 def write_audio_tags(filepath: str, artist: str, title: str, album: str = "", cover_bytes: bytes | None = None) -> bool:
     """Embeds metadata (Artist, Title, Album, and Cover Art) into .m4a or .mp3 files."""
     ext = os.path.splitext(filepath)[1].lower()
-    cover_fmt = detect_cover_format(cover_bytes)
     try:
         if ext == ".m4a":
             audio = MP4(filepath)
@@ -721,8 +917,8 @@ def write_audio_tags(filepath: str, artist: str, title: str, album: str = "", co
             audio["aART"] = [artist]
             if album:
                 audio["\xa9alb"] = [album]
-            if cover_bytes and cover_fmt:
-                audio["covr"] = [MP4Cover(cover_bytes, imageformat=cover_fmt[1])]
+            if cover_bytes:
+                audio["covr"] = [MP4Cover(cover_bytes, imageformat=MP4Cover.FORMAT_JPEG)]
             audio.save()
             return True
 
@@ -743,12 +939,12 @@ def write_audio_tags(filepath: str, artist: str, title: str, album: str = "", co
                 tags.delall("TALB")
                 tags.add(TALB(encoding=3, text=album))
 
-            if cover_bytes and cover_fmt:
+            if cover_bytes:
                 tags.delall("APIC")
                 tags.add(
                     APIC(
                         encoding=3,
-                        mime=cover_fmt[0],
+                        mime="image/jpeg",
                         type=3,
                         desc="Cover",
                         data=cover_bytes,
@@ -761,1015 +957,335 @@ def write_audio_tags(filepath: str, artist: str, title: str, album: str = "", co
     return False
 
 
-# =====================================================================
-# 🎯 STRICT ORIGINAL TRACK MATCHING & ANTI-REMIX SCORER
-# =====================================================================
-UNWANTED_VERSION_KEYWORDS = (
-    "slowed",
-    "reverb",
-    "sped up",
-    "sped-up",
-    "speed up",
-    "nightcore",
-    "8d audio",
-    "8d ",
-    "remix",
-    "r3mix",
-    "remake",
-    "rework",
-    "flip",
-    "bootleg",
-    "mashup",
-    "cover",
-    "tribute",
-    "karaoke",
-    "instrumental",
-    "bass boosted",
-    "1 hour",
-    "10 hours",
-    "loop",
-    "reaction",
-    "tutorial",
-    "piano version",
-    "guitar cover",
-    "tiktok version",
-    "acoustic",
-    "unplugged",
-    "concert",
-    "live at",
-    "live in ",
-    "live from ",
-    "(live",
-    "live performance",
-    " edit)",
-    " edit]",
-    "8-bit",
-    "16-bit",
-    "emulation",
-    "акустика",
-    "кавер",
-    "ремикс",
-    "ремікс",
-    "минус",
-    "мінус",
-    "караоке",
-)
-
-
-def _strip_feat_clause(text: str) -> str:
-    return re.sub(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]", "", text or "", flags=re.IGNORECASE).strip()
-
-
-def score_candidate(
-    title: str,
-    channel: str,
-    duration: int | float | None,
-    query: str,
-    ref_artist: str = "",
-    ref_title: str = "",
-    ref_duration: int | None = None,
-) -> tuple[int, bool]:
-    """
-    Scores a track candidate and determines if it qualifies as a STRICT STUDIO ORIGINAL.
-    Requires: zero remix/slowed/cover words, distinctive title words matched in candidate title,
-    artist words matched (accent-insensitive), and exact duration match (±10-16s of studio ref).
-    """
-    q_low = normalize_accents(query)
-    title_low = normalize_accents(title)
-    channel_low = normalize_accents(channel)
-    combined = f"{title_low} {channel_low}"
-
-    score = 0
-    unwanted_hit = False
-
-    if channel_low.endswith("- topic"):
-        score += 60
-    if "official audio" in title_low:
-        score += 45
-    elif "official music video" in title_low or "official video" in title_low:
-        score += 25
-    elif "official lyric" in title_low or "audio" in title_low:
-        score += 18
-    if "vevo" in channel_low or "official" in channel_low:
-        score += 25
-
-    for bad in UNWANTED_VERSION_KEYWORDS:
-        kw = bad.strip(" ()[]")
-        user_wants = kw in q_low or (kw == "reverb" and "slowed" in q_low)
-        if bad in combined:
-            if user_wants:
-                score += 65
-            else:
-                score -= 90
-                unwanted_hit = True
-
-    # Catch abbreviated instrumental/drumless tags like 'MY ONLY VICE inst' without matching 'instant'/'instead'
-    if re.search(r"\b(?:inst|instr|drumless)\b", combined):
-        if re.search(r"\b(?:inst|instr|instrumental|drumless)\b", q_low):
-            score += 65
-        else:
-            score -= 90
-            unwanted_hit = True
-
-    dur_ok = True
-    dur_matched_ref = False
-    if duration:
-        dur = int(duration)
-        if dur <= 40:
-            score -= 100
-            dur_ok = False
-        elif dur > 720:
-            score -= 70
-            dur_ok = False
-        elif 90 <= dur <= 420:
-            score += 10
-
-        if ref_duration:
-            diff = abs(dur - int(ref_duration))
-            if diff <= 10:
-                score += 60
-                dur_matched_ref = True
-            elif diff <= 16:
-                score += 30
-                dur_matched_ref = True
-            elif diff >= 35:
-                score -= 65
-                dur_ok = False
-    else:
-        dur_ok = False
-
-    # Distinctive title tokens MUST match inside the candidate's title itself
-    # (prevents 'BB Trickz - Lil Peep' from ever matching 'Lil Peep - Lil Jeep'!)
-    raw_title_tokens = tokenize(ref_title) if ref_title and ref_title != "Unknown Track" else tokenize(query)
-    artist_tokens = tokenize(ref_artist) if ref_artist and ref_artist != "Unknown Artist" else set()
-    distinct_title_tokens = (raw_title_tokens - artist_tokens) or raw_title_tokens
-    core_title_tokens = tokenize(_strip_feat_clause(ref_title)) if ref_title and ref_title != "Unknown Track" else set()
-    core_distinct = (core_title_tokens - artist_tokens) or core_title_tokens
-    query_tokens = tokenize(query)
-
-    title_ratio = token_match_ratio(distinct_title_tokens, title_low) if distinct_title_tokens else 0.0
-    if core_distinct and core_distinct != distinct_title_tokens:
-        title_ratio = max(title_ratio, token_match_ratio(core_distinct, title_low))
-
-    if artist_tokens:
-        artist_ratio = token_match_ratio(artist_tokens, combined)
-        # Handle transliterated artist queries (e.g. query 'Океан Ельзи' vs Deezer 'Okean Elzy')
-        q_extra = query_tokens - distinct_title_tokens - core_distinct
-        if q_extra and artist_ratio < 0.55:
-            artist_ratio = max(artist_ratio, token_match_ratio(q_extra, combined))
-    else:
-        artist_ratio = token_match_ratio(query_tokens, combined)
-
-    score += int(title_ratio * 50)
-    score += int(artist_ratio * 40)
-
-    is_strict = (
-        not unwanted_hit
-        and dur_ok
-        and title_ratio >= 0.75
-        and artist_ratio >= 0.55
-        and (dur_matched_ref if ref_duration else True)
-    )
-    return score, is_strict
-
-
-# =====================================================================
-# 🔎 LIGHTWEIGHT PURE-HTTP SEARCH (ITUNES + DEEZER + SOUNDCLOUD + AUDIUS)
-# =====================================================================
-async def get_audius_host() -> str:
-    now = time.time()
-    if now - AUDIUS_HOST_CACHE["ts"] < 1800 and AUDIUS_HOST_CACHE["host"]:
-        return AUDIUS_HOST_CACHE["host"]
-    try:
-        assert bot.session is not None
-        async with bot.session.get("https://api.audius.co", timeout=aiohttp.ClientTimeout(total=3)) as r:
-            if r.status == 200:
-                hosts = (await r.json(content_type=None)).get("data") or []
-                if hosts:
-                    AUDIUS_HOST_CACHE["host"] = hosts[0]
-                    AUDIUS_HOST_CACHE["ts"] = now
-    except Exception:
-        pass
-    return AUDIUS_HOST_CACHE["host"]
-
-
-async def search_audius_candidates(
-    query: str, ref_artist: str, ref_title: str, ref_duration: int | None, limit: int = 5
-) -> list[dict]:
-    """Searches Audius public JSON API (~0.6s, pure HTTP, direct 320 kbps MP3 streams)."""
+async def search_audius_fallback(query: str, limit: int = 3) -> list[dict]:
+    """Backup source: Queries the public Audius API (no keys/cookies needed, direct MP3 stream)."""
+    url = f"https://discoveryprovider.audius.co/v1/tracks/search?query={quote(query)}&app_name=tg_music_bot"
     results = []
     try:
-        assert bot.session is not None
-        host = await get_audius_host()
-        url = f"{host}/v1/tracks/search?query={quote(query)}&app_name=tg_music_bot"
-        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=4)) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json(content_type=None)
-            for item in (data.get("data") or [])[:limit]:
-                tid = item.get("id")
-                dur = item.get("duration") or 0
-                if not tid or int(dur) <= 40:
-                    continue
-                if item.get("is_stream_gated"):
-                    continue
-                raw_title = item.get("title") or query
-                uploader = (item.get("user") or {}).get("name") or "Unknown Artist"
-                artist, title = extract_artist_and_title({"title": raw_title, "uploader": uploader}, query)
-                score, is_strict = score_candidate(
-                    raw_title, uploader, dur, query, ref_artist, ref_title, ref_duration
-                )
-                artwork = (item.get("artwork") or {}).get("480x480") or ""
-                results.append({
-                    "id": f"audius:{tid}",
-                    "url": f"{host}/v1/tracks/{tid}/stream?app_name=tg_music_bot",
-                    "artist": artist,
-                    "title": title,
-                    "raw_title": raw_title,
-                    "channel": uploader,
-                    "duration": int(dur),
-                    "duration_str": format_duration(dur),
-                    "thumbnail": artwork,
-                    "source": "Audius",
-                    "_score": score,
-                    "_strict": is_strict,
-                })
+        timeout = aiohttp.ClientTimeout(total=5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    for item in (data.get("data") or [])[:limit]:
+                        track_id = item.get("id")
+                        if not track_id:
+                            continue
+                        duration = item.get("duration") or 0
+                        if duration and int(duration) <= 35:
+                            continue
+                        stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=tg_music_bot"
+                        artwork = (item.get("artwork") or {}).get("480x480") or ""
+                        artist = (item.get("user") or {}).get("name") or "Unknown Artist"
+                        title = item.get("title") or query
+                        results.append({
+                            "url": stream_url,
+                            "artist": artist,
+                            "title": title,
+                            "duration": duration,
+                            "duration_str": format_duration(duration),
+                            "thumbnail": artwork,
+                            "source": "Audius",
+                        })
     except Exception as e:
-        tlog("WARN", f"Audius search error: {type(e).__name__}: {e}")
+        tlog("WARN", f"Audius backup lookup error: {e}")
     return results
 
 
-SC_CLIENT_CACHE: dict = {"id": None, "ts": 0.0}
-
-
-async def get_sc_client_id(force_refresh: bool = False) -> str | None:
-    """Auto-fetches and caches SoundCloud's public client_id (~0.18s once every 3 hours)."""
-    now = time.time()
-    if not force_refresh and SC_CLIENT_CACHE["id"] and (now - SC_CLIENT_CACHE["ts"] < 10800):
-        return SC_CLIENT_CACHE["id"]
-    try:
-        assert bot.session is not None
-        async with bot.session.get("https://soundcloud.com", timeout=aiohttp.ClientTimeout(total=5)) as r:
-            if r.status != 200:
-                return SC_CLIENT_CACHE["id"]
-            html = await r.text()
-        js_urls = re.findall(r'https://a-v2\.sndcdn\.com/assets/[^"]+\.js', html)
-        for u in reversed(js_urls[-6:]):
-            async with bot.session.get(u, timeout=aiohttp.ClientTimeout(total=4)) as jr:
-                if jr.status != 200:
-                    continue
-                txt = await jr.text()
-            m = re.search(r'client_id:"([a-zA-Z0-9]{20,40})"', txt)
-            if m:
-                SC_CLIENT_CACHE["id"] = m.group(1)
-                SC_CLIENT_CACHE["ts"] = now
-                return m.group(1)
-    except Exception as e:
-        tlog("WARN", f"SoundCloud client_id fetch error: {type(e).__name__}: {e}")
-    return SC_CLIENT_CACHE["id"]
-
-
-def get_playable_sc_transcodings(transcodings: list[dict]) -> list[dict]:
+def find_candidate_tracks_sync(query: str) -> list[dict]:
     """
-    Filters out SoundCloud Go+ previews (snipped=True) and FairPlay/DRM encrypted streams
-    (cbc-encrypted-hls, ctr-encrypted-hls, skd://), returning open streams sorted by speed/quality.
+    Collects a ranked list of candidate streams across SoundCloud, YouTube, and Bilibili
+    for direct Mini App downloads, skipping 30-second previews.
     """
-    playable: list[dict] = []
-    for t in transcodings or []:
-        if not isinstance(t, dict) or t.get("snipped"):
-            continue
-        fmt = t.get("format") or {}
-        proto = str(fmt.get("protocol") or "").lower()
-        url = str(t.get("url") or "").lower()
-        if not url or "encrypted" in proto or "encrypted" in url:
-            continue
-        if proto not in ("progressive", "hls"):
-            continue
-        playable.append(t)
+    start_t = time.perf_counter()
+    search_sources = [
+        ("SoundCloud", f"scsearch3:{query}"),
+        ("YouTube", f"ytsearch3:{query}"),
+        ("Bilibili", f"bilisearch2:{query}"),
+    ]
 
-    def _rank(t: dict) -> int:
-        fmt = t.get("format") or {}
-        proto = str(fmt.get("protocol") or "").lower()
-        mime = str(fmt.get("mime_type") or "").lower()
-        preset = str(t.get("preset") or "").lower()
-        if proto == "progressive":
-            return 0
-        if "mp4" in mime and "160" in preset:
-            return 1
-        if "mp4" in mime:
-            return 2
-        if "mpeg" in mime and "mpegurl" not in mime:
-            return 3
-        return 4
-
-    playable.sort(key=_rank)
-    return playable
-
-
-async def search_soundcloud_candidates(
-    query: str, ref_artist: str, ref_title: str, ref_duration: int | None, limit: int = 10
-) -> list[dict]:
-    """Ultra-fast pure-HTTP SoundCloud API v2 search (~0.13s, skips Go+ snippets and DRM encrypted-hls)."""
-    results = []
-    try:
-        assert bot.session is not None
-        cid = await get_sc_client_id()
-        if not cid:
-            return []
-        url = f"https://api-v2.soundcloud.com/search/tracks?q={quote(query)}&client_id={cid}&limit={limit}"
-        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=4)) as resp:
-            if resp.status in (401, 403):
-                cid = await get_sc_client_id(force_refresh=True)
-                if not cid:
-                    return []
-                url = f"https://api-v2.soundcloud.com/search/tracks?q={quote(query)}&client_id={cid}&limit={limit}"
-                async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=4)) as r2:
-                    if r2.status != 200:
-                        return []
-                    data = await r2.json(content_type=None)
-            elif resp.status != 200:
-                return []
-            else:
-                data = await resp.json(content_type=None)
-
-        for item in data.get("collection") or []:
-            if not item:
-                continue
-            policy = str(item.get("policy") or "").upper()
-            dur = int((item.get("duration") or 0) // 1000)
-            full_dur = int((item.get("full_duration") or 0) // 1000)
-            # Skip SoundCloud Go+ 30s snippets completely!
-            if policy == "SNIPPET" or dur <= 40 or (full_dur > 45 and dur < full_dur - 15):
-                continue
-            open_trans = get_playable_sc_transcodings((item.get("media") or {}).get("transcodings") or [])
-            if not open_trans:
-                # Skip FairPlay/DRM-only tracks (cbc-encrypted-hls / ctr-encrypted-hls)
-                continue
-
-            raw_title = (item.get("title") or query).strip()
-            uploader = ((item.get("user") or {}).get("username") or "Unknown Artist").strip()
-            artist, title = extract_artist_and_title({"title": raw_title, "uploader": uploader}, query)
-            score, is_strict = score_candidate(
-                raw_title, uploader, dur, query, ref_artist, ref_title, ref_duration
-            )
-            thumb = (item.get("artwork_url") or "").replace("-large.", "-t300x300.")
-            results.append({
-                "id": f"sc:{item.get('id') or uuid.uuid4().hex[:8]}",
-                "url": item.get("permalink_url") or "",
-                "transcodings": open_trans,
-                "artist": artist,
-                "title": title,
-                "raw_title": raw_title,
-                "channel": uploader,
-                "duration": dur,
-                "duration_str": format_duration(dur),
-                "thumbnail": thumb,
-                "source": "SoundCloud",
-                "_score": score,
-                "_strict": is_strict,
-            })
-    except Exception as e:
-        tlog("WARN", f"SoundCloud HTTP search error: {type(e).__name__}: {e}")
-    return results
-
-
-async def download_soundcloud_direct(cand: dict, tmp_dir: str) -> dict:
-    """
-    Downloads SoundCloud track directly via HTTP progressive MP3 or zero-reencode ffmpeg -c copy HLS
-    (~1.0-1.5s total, ZERO yt-dlp startup overhead, ~15 MB RAM, skips FairPlay DRM streams).
-    """
-    assert bot.session is not None
-    cid = await get_sc_client_id()
-    trans = get_playable_sc_transcodings(cand.get("transcodings") or [])
-    if not cid or not trans:
-        raise RuntimeError("No open (non-DRM) SoundCloud transcoding URL")
-
-    last_err = "SoundCloud download failed"
-    filepath = ""
-    ext = "m4a"
-
-    for pick in trans[:2]:
-        fmt = pick.get("format") or {}
-        proto = str(fmt.get("protocol") or "").lower()
-        mime = str(fmt.get("mime_type") or "").lower()
-
-        try:
-            sep = "&" if "?" in pick["url"] else "?"
-            async with bot.session.get(f"{pick['url']}{sep}client_id={cid}", timeout=aiohttp.ClientTimeout(total=6)) as r:
-                if r.status != 200:
-                    last_err = f"SoundCloud transcoding HTTP {r.status}"
-                    continue
-                stream_url = (await r.json(content_type=None)).get("url")
-            if not stream_url:
-                last_err = "SoundCloud stream URL empty"
-                continue
-
-            if proto == "progressive":
-                ext = "mp3" if "mpeg" in mime else "m4a"
-                filepath = os.path.join(tmp_dir, f"track.{ext}")
-                async with bot.session.get(stream_url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
-                    if resp.status != 200:
-                        last_err = f"SoundCloud stream HTTP {resp.status}"
-                        continue
-                    with open(filepath, "wb") as f:
-                        async for chunk in resp.content.iter_chunked(65536):
-                            f.write(chunk)
-            else:
-                if not FFMPEG_PATH:
-                    raise RuntimeError("FFmpeg required for SoundCloud HLS")
-                ext = "m4a" if ("mp4" in mime or "aac" in str(pick.get("preset") or "").lower()) else "mp3"
-                filepath = os.path.join(tmp_dir, f"track.{ext}")
-                cmd = [
-                    FFMPEG_PATH, "-y", "-loglevel", "error", "-threads", "1",
-                    "-i", stream_url, "-c", "copy",
-                    *(["-movflags", "+faststart"] if ext == "m4a" else []),
-                    filepath,
-                ]
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                try:
-                    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=55)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    last_err = "SoundCloud HLS ffmpeg timed out"
-                    continue
-                if proc.returncode != 0 or not os.path.exists(filepath):
-                    last_err = f"SoundCloud HLS error: {stderr.decode('utf-8', errors='replace').strip()[:180]}"
-                    continue
-
-            if os.path.exists(filepath) and os.path.getsize(filepath) >= 40_000:
-                last_err = ""
-                break
-            last_err = "SoundCloud file too small"
-        except Exception as e:
-            last_err = f"{type(e).__name__}: {e}"
-
-    if last_err or not filepath or not os.path.exists(filepath):
-        raise RuntimeError(last_err or "SoundCloud download failed")
-
-    target_fmt = AUDIO_FORMAT if AUDIO_FORMAT in ("m4a", "mp3") else "m4a"
-    if target_fmt == "mp3" and ext != "mp3" and FFMPEG_PATH:
-        filepath = await convert_audio_low_ram(filepath, "mp3")
-        ext = "mp3"
-
-    return {
-        "filepath": filepath,
-        "ext": ext,
-        "duration": cand.get("duration"),
-        "abr": None,
-        "source": "SoundCloud",
+    ydl_opts = {
+        "extract_flat": "in_playlist",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
     }
 
+    candidates = []
+    seen_urls = set()
 
-def _studio_track_relevance(artist: str, title: str, album: str, query: str) -> tuple[bool, int]:
-    """Filters and scores a studio catalog result (iTunes/Deezer) against the user's search query."""
-    q_low = normalize_accents(query)
-    combined = normalize_accents(f"{artist} {title} {album}")
-    if any(w in combined and w not in q_low for w in ITUNES_BAD_WORDS):
-        return False, -100
+    for source_name, source_query in search_sources:
+        try:
+            tlog("SEARCH", f"Checking {Colors.BOLD}{source_name}{Colors.RESET} ({source_query})...")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(source_query, download=False)
+                entries = info.get("entries") or []
 
-    q_tokens = tokenize(query)
-    if not q_tokens:
-        return True, 50
+                for entry in entries:
+                    if not entry:
+                        continue
+                    url = entry.get("url") or entry.get("webpage_url")
+                    if not url or url in seen_urls:
+                        continue
 
-    artist_overlap = token_match_ratio(q_tokens, artist)
-    full_overlap = token_match_ratio(q_tokens, f"{artist} {title}")
+                    duration = entry.get("duration")
+                    if duration and int(duration) <= 35:
+                        tlog("WARN", f"Skipped short preview ({duration}s) on {source_name}")
+                        continue
 
-    # If user typed artist + song (not just artist name), require real match on the full query
-    if len(q_tokens) >= 2 and artist_overlap < 0.85 and full_overlap < 0.6:
-        return False, -50
+                    seen_urls.add(url)
+                    artist, title = extract_artist_and_title(entry, query)
+                    thumbnail = entry.get("thumbnail")
+                    if not thumbnail and entry.get("thumbnails"):
+                        thumbnail = entry["thumbnails"][-1].get("url")
 
-    if len(q_tokens) == 1 and full_overlap < 0.99:
-        return False, -50
+                    candidates.append({
+                        "url": url,
+                        "artist": artist,
+                        "title": title,
+                        "duration": duration,
+                        "duration_str": format_duration(duration),
+                        "thumbnail": thumbnail or "",
+                        "source": source_name,
+                    })
 
-    score = int(full_overlap * 100)
-    if artist_overlap >= 0.85:
-        score += 15
-    # Slight penalty for alternate versions unless requested
-    for kw in ("remix", "sped up", "speed up", "live", "acoustic", "instrumental", "radio edit"):
-        if kw in combined and kw not in q_low:
-            score -= 35
-    return True, score
-
-
-async def search_itunes_tracks(query: str, limit: int = 15) -> list[dict]:
-    """Pure-HTTP iTunes catalog search (~0.18s, zero keys)."""
-    results: list[dict] = []
-    try:
-        assert bot.session is not None
-        url = f"https://itunes.apple.com/search?term={quote(query)}&entity=song&limit={limit}"
-        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=3.5)) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json(content_type=None)
-
-        for item in data.get("results") or []:
-            artist = (item.get("artistName") or "").strip()
-            title = (item.get("trackName") or "").strip()
-            album = (item.get("collectionName") or "").strip()
-            dur_ms = item.get("trackTimeMillis") or 0
-            dur = round(dur_ms / 1000) if dur_ms else None
-            if not artist or not title or (dur and dur <= 35):
-                continue
-
-            ok, rel_score = _studio_track_relevance(artist, title, album, query)
-            if not ok:
-                continue
-
-            artwork = item.get("artworkUrl100", "")
-            cover_url = artwork.replace("100x100bb", "300x300bb") if artwork else ""
-            results.append({
-                "id": f"itunes:{item.get('trackId') or uuid.uuid4().hex[:8]}",
-                "url": "",
-                "artist": artist,
-                "title": title,
-                "album": album,
-                "duration": dur,
-                "duration_str": format_duration(dur),
-                "thumbnail": cover_url,
-                "source": "iTunes",
-                "catalog_verified": True,
-                "_rel": rel_score,
-            })
-    except Exception as e:
-        tlog("WARN", f"iTunes search error: {type(e).__name__}: {e}")
-    return results
-
-
-async def search_deezer_tracks(query: str, limit: int = 15) -> list[dict]:
-    """Pure-HTTP Deezer catalog search (~0.10s, zero keys — fills gaps where iTunes omits originals)."""
-    results: list[dict] = []
-    try:
-        assert bot.session is not None
-        url = f"https://api.deezer.com/search?q={quote(query)}&limit={limit}"
-        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=3.5)) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json(content_type=None)
-
-        for item in data.get("data") or []:
-            artist = ((item.get("artist") or {}).get("name") or "").strip()
-            title = (item.get("title") or "").strip()
-            alb = item.get("album") or {}
-            album = (alb.get("title") or "").strip()
-            dur = item.get("duration")
-            if not artist or not title or (dur and int(dur) <= 35):
-                continue
-
-            ok, rel_score = _studio_track_relevance(artist, title, album, query)
-            if not ok:
-                continue
-
-            cover_url = alb.get("cover_medium") or alb.get("cover_big") or alb.get("cover") or ""
-            results.append({
-                "id": f"dz:{item.get('id') or uuid.uuid4().hex[:8]}",
-                "url": "",
-                "artist": artist,
-                "title": title,
-                "album": album,
-                "duration": int(dur) if dur else None,
-                "duration_str": format_duration(dur),
-                "thumbnail": cover_url,
-                "source": "Deezer",
-                "catalog_verified": True,
-                "_rel": rel_score + 5,  # Slight tie-break boost for Deezer studio relevance ranking
-            })
-    except Exception as e:
-        tlog("WARN", f"Deezer search error: {type(e).__name__}: {e}")
-    return results
-
-
-def _dedupe_track_key(artist: str, title: str) -> str:
-    clean_t = _strip_feat_clause(title)
-    a = re.sub(r"[^a-z0-9а-яёіїєґ]+", "", normalize_accents(artist))
-    t = re.sub(r"[^a-z0-9а-яёіїєґ]+", "", normalize_accents(clean_t or title))
-    return f"{a}|{t}"
-
-
-async def search_tracks_async(query: str) -> list[dict]:
-    """
-    Variant A parallel search (~0.3s, <2 MB RAM):
-      - Official studio catalog (iTunes + Deezer) on top (clean Artist — Title + exact duration)
-      - Playable SoundCloud tracks (non-snippet, non-DRM) mixed below for underground / unreleased music
-      - Audius backup only if both catalog and SoundCloud returned 0 tracks.
-    """
-    t0 = time.perf_counter()
-    tlog("SEARCH", f"Querying {Colors.BOLD}iTunes + Deezer + SoundCloud{Colors.RESET} ({query})...")
-
-    it_tracks, dz_tracks, sc_tracks = await asyncio.gather(
-        search_itunes_tracks(query, limit=15),
-        search_deezer_tracks(query, limit=15),
-        search_soundcloud_candidates(query, "", "", None, limit=15),
-    )
-
-    # Merge & deduplicate official studio catalog (Deezer + iTunes)
-    studio_merged: list[dict] = []
-    seen_keys: set[str] = set()
-    studio_pool = sorted(dz_tracks + it_tracks, key=lambda x: x.get("_rel", 0), reverse=True)
-    for tr in studio_pool:
-        k = _dedupe_track_key(tr["artist"], tr["title"])
-        if k in seen_keys:
+            if len(candidates) >= 2 and source_name == "YouTube":
+                break
+        except Exception as e:
+            tlog("WARN", f"Lookup error on {source_name}: {e}")
             continue
-        seen_keys.add(k)
-        tr.pop("_rel", None)
-        studio_merged.append(tr)
 
-    # Keep top studio hits (up to 10), then append unique playable SoundCloud tracks
-    sc_sorted = sorted(sc_tracks, key=lambda x: x.get("_score", 0), reverse=True)
-    sc_unique: list[dict] = []
-    for tr in sc_sorted:
-        k = _dedupe_track_key(tr["artist"], tr["title"])
-        # Also skip if SoundCloud title+artist duplicates an already listed studio hit
-        if k in seen_keys:
-            continue
-        seen_keys.add(k)
-        tr.pop("_score", None)
-        tr.pop("_strict", None)
-        sc_unique.append(tr)
-
-    tracks = (studio_merged[:10] + sc_unique)[:MAX_SEARCH_RESULTS]
-    if len(tracks) < MAX_SEARCH_RESULTS and len(studio_merged) > 10:
-        tracks.extend(studio_merged[10 : MAX_SEARCH_RESULTS - len(tracks) + 10])
-        tracks = tracks[:MAX_SEARCH_RESULTS]
-
-    if not tracks:
-        tlog("WARN", "iTunes/Deezer/SoundCloud returned empty, checking Audius...")
-        aud = await search_audius_candidates(query, "", "", None, limit=MAX_SEARCH_RESULTS)
-        for tr in aud:
-            tr.pop("_score", None)
-            tr.pop("_strict", None)
-        tracks = aud[:MAX_SEARCH_RESULTS]
-
-    elapsed = time.perf_counter() - t0
+    elapsed = time.perf_counter() - start_t
     tlog(
         "SEARCH",
-        f"Search summary: {Colors.BOLD}{len(tracks)}{Colors.RESET} tracks "
-        f"(Studio={len(studio_merged[:10])}, SC={len(sc_unique)}) in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
+        f"Prepared {Colors.GREEN}{len(candidates)}{Colors.RESET} stream candidates in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
     )
-    return tracks
+    return candidates
 
 
-# =====================================================================
-# ⬇️ MULTI-SOURCE DOWNLOAD ENGINE (YOUTUBE-FREE: SOUNDCLOUD + AUDIUS)
-# =====================================================================
-def _find_audio_in_dir(folder: str) -> str | None:
-    audio_exts = {".m4a", ".mp3", ".opus", ".webm", ".ogg", ".aac", ".flac", ".wav"}
-    files = [
-        os.path.join(folder, name)
-        for name in os.listdir(folder)
-        if os.path.isfile(os.path.join(folder, name))
+def search_tracks_sync(query: str) -> list[dict]:
+    """Searches for multiple tracks across SoundCloud, YouTube, and Bilibili for chat pagination."""
+    start_t = time.perf_counter()
+    half_limit = max(10, MAX_SEARCH_RESULTS // 2)
+    search_sources = [
+        ("SoundCloud", f"scsearch{half_limit}:{query}"),
+        ("YouTube", f"ytsearch{half_limit}:{query}"),
+        ("Bilibili", f"bilisearch5:{query}"),
     ]
-    for p in files:
-        if os.path.splitext(p)[1].lower() in audio_exts:
-            return p
-    return files[0] if files else None
 
-
-async def convert_audio_low_ram(src_path: str, target_fmt: str) -> str:
-    """Single-threaded low-RAM FFmpeg audio extraction/conversion."""
-    if not FFMPEG_PATH:
-        return src_path
-    out_path = os.path.splitext(src_path)[0] + f".{target_fmt}"
-    if os.path.abspath(out_path) == os.path.abspath(src_path):
-        out_path = os.path.splitext(src_path)[0] + f"_conv.{target_fmt}"
-
-    src_ext = os.path.splitext(src_path)[1].lower()
-    # Fast zero-reencode AAC stream copy when YouTube served progressive .mp4 (e.g. itag 18)
-    if src_ext == ".mp4" and target_fmt == "m4a":
-        copy_cmd = [
-            FFMPEG_PATH, "-y", "-loglevel", "error", "-threads", "1",
-            "-i", src_path, "-vn", "-c:a", "copy", "-movflags", "+faststart", out_path,
-        ]
-        p = await asyncio.create_subprocess_exec(*copy_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            await asyncio.wait_for(p.communicate(), timeout=60)
-            if p.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
-                try:
-                    os.remove(src_path)
-                except OSError:
-                    pass
-                return out_path
-        except asyncio.TimeoutError:
-            p.kill()
-
-    codec_args = (
-        ["-c:a", "libmp3lame", "-b:a", f"{AUDIO_BITRATE}k"]
-        if target_fmt == "mp3"
-        else ["-c:a", "aac", "-b:a", f"{AUDIO_BITRATE}k", "-movflags", "+faststart"]
-    )
-    cmd = [
-        FFMPEG_PATH, "-y", "-loglevel", "error", "-threads", "1",
-        "-i", src_path, "-vn", *codec_args, out_path,
-    ]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
-    except asyncio.TimeoutError:
-        proc.kill()
-        raise RuntimeError("FFmpeg conversion timed out")
-    if proc.returncode != 0 or not os.path.exists(out_path):
-        raise RuntimeError(f"FFmpeg error: {stderr.decode('utf-8', errors='replace').strip()[:200]}")
-    try:
-        os.remove(src_path)
-    except OSError:
-        pass
-    return out_path
-
-
-async def download_audius_direct(cand: dict, tmp_dir: str) -> dict:
-    """Streams direct MP3 from Audius via aiohttp (~1.3s, ~35 MB RAM, zero subprocesses!)."""
-    assert bot.session is not None
-    filepath = os.path.join(tmp_dir, "track.mp3")
-    timeout = aiohttp.ClientTimeout(total=40)
-    async with bot.session.get(cand["url"], timeout=timeout) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"Audius HTTP {resp.status}")
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if "text/html" in ctype or "application/json" in ctype:
-            raise RuntimeError(f"Audius returned non-audio ({ctype})")
-        total = 0
-        with open(filepath, "wb") as f:
-            async for chunk in resp.content.iter_chunked(65536):
-                total += len(chunk)
-                if total > 50 * 1024 * 1024:
-                    raise RuntimeError("Audius file exceeds 50 MB")
-                f.write(chunk)
-    if not os.path.exists(filepath) or os.path.getsize(filepath) < 50_000:
-        raise RuntimeError("Audius stream too small / empty")
-    return {
-        "filepath": filepath,
-        "ext": "mp3",
-        "duration": cand.get("duration"),
-        "abr": None,
-        "source": "Audius",
+    ydl_opts = {
+        "extract_flat": "in_playlist",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
     }
 
+    collected_results = []
+    seen_urls = set()
 
-def _clean_sc_search_title(title: str) -> str:
-    """Strips bracketed noise like [From ...] or (feat. ...) when querying SoundCloud."""
-    cleaned = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", title or "").strip()
-    return cleaned if len(cleaned) >= 2 else (title or "").strip()
+    for source_name, source_query in search_sources:
+        if source_name == "Bilibili" and len(collected_results) >= ITEMS_PER_PAGE:
+            break
+
+        try:
+            tlog("SEARCH", f"Querying {Colors.BOLD}{source_name}{Colors.RESET} ({source_query})...")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(source_query, download=False)
+                entries = info.get("entries") or []
+                added_from_source = 0
+
+                for entry in entries:
+                    if not entry:
+                        continue
+                    url = entry.get("url") or entry.get("webpage_url")
+                    if not url or url in seen_urls:
+                        continue
+
+                    duration = entry.get("duration")
+                    if duration and int(duration) <= 35:
+                        continue
+
+                    seen_urls.add(url)
+                    artist, title = extract_artist_and_title(entry, query)
+
+                    thumbnail = entry.get("thumbnail")
+                    if not thumbnail and entry.get("thumbnails"):
+                        thumbnail = entry["thumbnails"][-1].get("url")
+
+                    collected_results.append({
+                        "url": url,
+                        "artist": artist,
+                        "title": title,
+                        "duration": duration,
+                        "duration_str": format_duration(duration),
+                        "thumbnail": thumbnail or "",
+                        "source": source_name,
+                    })
+                    added_from_source += 1
+
+                tlog(
+                    "SEARCH",
+                    f"Source {Colors.BOLD}{source_name}{Colors.RESET} returned {Colors.GREEN}{added_from_source}{Colors.RESET} tracks",
+                )
+        except Exception as e:
+            tlog("WARN", f"Search error on {source_name}: {e}")
+            continue
+
+    elapsed = time.perf_counter() - start_t
+    tlog(
+        "SEARCH",
+        f"Search summary: {Colors.BOLD}{len(collected_results[:MAX_SEARCH_RESULTS])}{Colors.RESET} tracks found in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
+    )
+    return collected_results[:MAX_SEARCH_RESULTS]
+
+
+def download_raw_audio_sync(url: str) -> dict:
+    """Downloads the raw audio stream (.m4a or .mp3) and returns technical metadata."""
+    unique_id = str(uuid.uuid4())
+    output_template = os.path.join(DOWNLOAD_DIR, f"{unique_id}.%(ext)s")
+
+    ydl_opts = {
+        "format": (
+            "bestaudio[ext=m4a][protocol^=http]/"
+            "bestaudio[ext=mp3][protocol^=http]/"
+            "bestaudio[ext=m4a]/"
+            "bestaudio[ext=mp3]/"
+            "bestaudio"
+        ),
+        "outtmpl": output_template,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "extractor_args": {
+            "youtube": {"player_client": ["ios", "android", "tv", "web"]}
+        },
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        filepath = ydl.prepare_filename(info)
+
+        if not os.path.exists(filepath):
+            raise FileNotFoundError("File not found on disk after yt-dlp finished.")
+
+        artist, title = extract_artist_and_title(info)
+        thumbnail = info.get("thumbnail") or ""
+        if not thumbnail and info.get("thumbnails"):
+            thumbnail = info["thumbnails"][-1].get("url") or ""
+
+        return {
+            "filepath": filepath,
+            "artist": artist,
+            "title": title,
+            "duration": info.get("duration"),
+            "ext": info.get("ext") or "m4a",
+            "abr": info.get("abr"),
+            "thumbnail": thumbnail,
+        }
 
 
 async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: str = ""):
     """
-    Ultra-Fast v7 YouTube-Free pipeline (~40 MB RAM, 0 cookies, ~1-3s total):
-      0. Instant Telegram file_id cache (~0.2s)
-      1. Studio metadata (already verified if clicked from iTunes/Deezer search, or parallel Deezer+iTunes lookup)
-         + pure-HTTP open SoundCloud search (limit=15, skips Go+ snippets and FairPlay encrypted-hls skd://)
-      2. SoundCloud FIRST (~0.6-1.5s): direct download for user-clicked SoundCloud track or strict verified original
-      3. Audius backup (~0.5-1.5s): strict original check if SoundCloud had no exact original
-      4. Verified close fallback on SoundCloud/Audius (score >= 45 and duration within ±35s of studio ref)
-      5. Embed clean official Artist/Title/Album + cover -> IPv4 upload to Telegram -> delete temp folder
+    Downloads track with automatic multi-source failover,
+    embeds cover art & metadata, sends to Telegram, and deletes the temporary file.
     """
-    total_start = time.perf_counter()
     init_artist = track_data.get("artist") or "Unknown Artist"
     init_title = track_data.get("title") or "Track"
-    query_str = track_data.get("query") or (
-        f"{init_artist} - {init_title}" if init_artist != "Unknown Artist" else init_title
-    )
+    sep = " - "
+    query_str = track_data.get("query") or f"{init_artist}{sep}{init_title}"
+
     display_name = (
-        f"{init_artist} — {init_title}" if init_artist != "Unknown Artist" else query_str
+        f"{init_artist} — {init_title}"
+        if init_artist != "Unknown Artist"
+        else query_str
     )
 
-    progress_msg = await bot.send_message(chat_id, f"⬇️ Downloading: {display_name}...")
-    progress_msg_id = progress_msg["message_id"]
-    tmp_dir = os.path.join(DOWNLOAD_DIR, ".tmp", uuid.uuid4().hex[:12])
+    progress_msg = await bot.send_message(
+        chat_id=chat_id,
+        text=f"⬇️ Downloading: {display_name}...",
+    )
+    filepath = None
 
     try:
-        # Step 0: Check Telegram file_id cache first!
-        raw_id = str(track_data.get("id") or "")
-        catalog_cache_key = raw_id if raw_id.startswith(("itunes:", "dz:", "sc:", "audius:")) else None
-        text_cache_key = make_track_cache_key(init_artist, init_title) if init_artist != "Unknown Artist" else None
+        candidates = []
+        if track_data.get("url"):
+            candidates.append(track_data)
 
-        cached = get_cached_file_id(catalog_cache_key, text_cache_key)
-        if cached:
-            tlog("CACHE", f"Instant cache hit ➔ delivering to chat {chat_id} {user_label}")
-            try:
-                await bot.send_audio_cached(chat_id, cached["file_id"])
-                await bot.delete_message(chat_id, progress_msg_id)
-                return
-            except Exception as ce:
-                tlog("WARN", f"Cached file_id expired ({ce}), downloading fresh...")
+        extra_candidates = await asyncio.to_thread(find_candidate_tracks_sync, query_str)
+        for c in extra_candidates:
+            if not any(existing.get("url") == c["url"] for existing in candidates):
+                candidates.append(c)
 
-        # Step 1: Studio metadata + SoundCloud candidates in parallel (~0.15-0.30s!)
-        is_direct_sc_pick = bool(
-            track_data.get("source") == "SoundCloud"
-            and get_playable_sc_transcodings(track_data.get("transcodings") or [])
-        )
-        is_direct_audius_pick = bool(
-            track_data.get("source") == "Audius" and track_data.get("url")
-        )
-        is_catalog_pick = bool(track_data.get("catalog_verified"))
+        if len(candidates) < 2:
+            audius_candidates = await search_audius_fallback(query_str, limit=2)
+            candidates.extend(audius_candidates)
 
-        clean_title_for_sc = _clean_sc_search_title(init_title)
-        initial_sc_q = (
-            f"{init_artist} {clean_title_for_sc}".strip()
-            if init_artist != "Unknown Artist"
-            else query_str
-        )
-        t_lookup = time.perf_counter()
+        if not candidates:
+            tlog("WARN", f"No audio streams found across any source for: \"{query_str}\"")
+            await progress_msg.edit_text("❌ Could not find an audio stream for this song.")
+            return
 
-        if is_catalog_pick:
-            official_meta = {
-                "found": True,
-                "source": track_data.get("source") or "Catalog",
-                "artist": init_artist,
-                "title": init_title,
-                "album": track_data.get("album") or "",
-                "duration": track_data.get("duration"),
-                "cover_url": track_data.get("thumbnail") or "",
-            }
-            sc_cands = await search_soundcloud_candidates(
-                initial_sc_q, init_artist, init_title, official_meta.get("duration"), limit=15
-            )
-        elif is_direct_sc_pick or is_direct_audius_pick:
-            # User explicitly chose this SoundCloud/Audius track — check official catalog only for cleaner tags/cover
-            official_meta = await fetch_official_metadata(init_artist, init_title, query_str)
-            sc_cands = []
-        else:
-            # Mini App / text request — run Deezer+iTunes & SoundCloud in parallel!
-            official_meta, sc_cands = await asyncio.gather(
-                fetch_official_metadata(init_artist, init_title, query_str),
-                search_soundcloud_candidates(initial_sc_q, init_artist, init_title, track_data.get("duration"), limit=15),
-            )
-
-        ref_artist = official_meta["artist"] if official_meta["found"] else init_artist
-        ref_title = official_meta["title"] if official_meta["found"] else init_title
-        ref_duration = official_meta.get("duration") or track_data.get("duration")
-        search_q = (
-            f"{ref_artist} {_clean_sc_search_title(ref_title)}".strip()
-            if ref_artist != "Unknown Artist"
-            else query_str
-        )
-
-        # Check cache again with official studio artist+title!
-        official_cache_key = make_track_cache_key(ref_artist, ref_title) if official_meta["found"] else None
-        if official_cache_key and official_cache_key != text_cache_key:
-            cached = get_cached_file_id(official_cache_key)
-            if cached:
-                tlog("CACHE", f"Instant cache hit (studio match) ➔ chat {chat_id} {user_label}")
-                try:
-                    await bot.send_audio_cached(chat_id, cached["file_id"])
-                    await bot.delete_message(chat_id, progress_msg_id)
-                    return
-                except Exception:
-                    pass
-
-        # Score SoundCloud candidates against verified studio artist/title/duration
-        for c in sc_cands:
-            sc_score, sc_strict = score_candidate(
-                c["raw_title"], c["channel"], c["duration"], query_str, ref_artist, ref_title, ref_duration
-            )
-            c["_score"] = sc_score
-            c["_strict"] = sc_strict
-        sc_cands.sort(key=lambda x: (x["_strict"], x["_score"]), reverse=True)
-        strict_sc = [c for c in sc_cands if c["_strict"]]
-        non_strict_sc = [c for c in sc_cands if not c["_strict"]]
-
-        # If user explicitly clicked a SoundCloud/Audius track from search, prioritize it first!
-        if is_direct_sc_pick or is_direct_audius_pick:
-            direct_cand = dict(track_data)
-            direct_cand.setdefault("raw_title", init_title)
-            direct_cand.setdefault("_score", 200)
-            direct_cand["_strict"] = True
-            strict_sc = [direct_cand] + strict_sc
-
-        cat_label = official_meta.get("source") or "Catalog"
-        tlog(
-            "SEARCH",
-            f"Catalog={cat_label if official_meta['found'] else 'miss'} (dur={ref_duration or '?'}s) │ "
-            f"SoundCloud: {len(sc_cands) + (1 if is_direct_sc_pick else 0)} open tracks "
-            f"({Colors.GREEN}{len(strict_sc)} strict original{Colors.RESET}) "
-            f"in {Colors.YELLOW}{time.perf_counter()-t_lookup:.2f}s{Colors.RESET}",
-        )
-
-        # Start downloading official cover art in background while audio downloads!
-        cover_task = asyncio.create_task(
-            download_image_bytes(official_meta.get("cover_url") or track_data.get("thumbnail") or "")
-        )
-
-        os.makedirs(tmp_dir, exist_ok=True)
-        dl_result = None
-        used_cand = None
+        raw_result = None
+        used_candidate = None
         dl_time = 0.0
 
-        async with DOWNLOAD_SEMAPHORE:
-            # Step 2: SoundCloud FIRST (~0.6-1.5s!) — strict originals or direct user selection
-            for cand in strict_sc[:2]:
-                src = cand.get("source") or "SoundCloud"
-                tlog(
-                    "DL",
-                    f"Exact original on [{Colors.BOLD}{src}{Colors.RESET}] (score={cand['_score']}, {cand['duration_str']}) "
-                    f"➔ {Colors.BOLD}{ref_artist} — {ref_title}{Colors.RESET}",
-                )
-                try:
-                    t0 = time.perf_counter()
-                    if src == "Audius":
-                        dl_result = await download_audius_direct(cand, tmp_dir)
-                    else:
-                        dl_result = await download_soundcloud_direct(cand, tmp_dir)
-                    dl_time = time.perf_counter() - t0
-                    used_cand = cand
-                    break
-                except Exception as err:
-                    tlog("WARN", f"Direct [{src}] failed ({err}). Trying next...")
+        for attempt_idx, cand in enumerate(candidates[:4], start=1):
+            cand_url = cand["url"]
+            cand_source = cand.get("source") or "Direct"
+            tlog(
+                "DL",
+                f"Attempt #{attempt_idx} [{Colors.BOLD}{cand_source}{Colors.RESET}] for [Chat: {chat_id}] {user_label} ➔ "
+                f"{Colors.BOLD}{init_artist} — {init_title}{Colors.RESET} │ URL: {Colors.GRAY}{cand_url}{Colors.RESET}",
+            )
+            try:
+                dl_start = time.perf_counter()
+                raw_result = await asyncio.to_thread(download_raw_audio_sync, cand_url)
+                dl_time = time.perf_counter() - dl_start
+                used_candidate = cand
+                break
+            except Exception as err:
+                tlog("WARN", f"Source [{cand_source}] failed ({err}). Switching to next backup source...")
+                continue
 
-            # Step 3: Audius original lookup (if SoundCloud had no strict original)
-            aud_cands: list[dict] = []
-            if not dl_result:
-                aud_cands = await search_audius_candidates(search_q, ref_artist, ref_title, ref_duration, limit=6)
-                strict_aud = [c for c in aud_cands if c["_strict"]]
-                for cand in strict_aud[:2]:
-                    tlog(
-                        "DL",
-                        f"Exact original on [{Colors.BOLD}Audius{Colors.RESET}] (score={cand['_score']}, {cand['duration_str']}) "
-                        f"➔ {Colors.BOLD}{ref_artist} — {ref_title}{Colors.RESET}",
-                    )
-                    try:
-                        t0 = time.perf_counter()
-                        dl_result = await download_audius_direct(cand, tmp_dir)
-                        dl_time = time.perf_counter() - t0
-                        used_cand = cand
-                        break
-                    except Exception as err:
-                        tlog("WARN", f"Audius download failed ({err}).")
+        if not raw_result or not used_candidate:
+            raise RuntimeError("All primary and backup sources failed to download the stream.")
 
-            # Step 4: Verified close fallback on SoundCloud / Audius (rejects wrong/unrelated songs!)
-            if not dl_result:
-                raw_fallbacks = sorted(
-                    aud_cands + non_strict_sc, key=lambda x: (x["_strict"], x["_score"]), reverse=True
-                )
-                fallbacks = [
-                    c for c in raw_fallbacks
-                    if c.get("_score", -999) >= 45
-                    and (not ref_duration or not c.get("duration") or abs(int(c["duration"]) - int(ref_duration)) <= 35)
-                ]
-                if raw_fallbacks and not fallbacks:
-                    tlog(
-                        "WARN",
-                        f"Skipped {len(raw_fallbacks)} low-quality/wrong-duration fallback(s) "
-                        f"(best score={raw_fallbacks[0].get('_score')}, dur={raw_fallbacks[0].get('duration_str')} vs ref={ref_duration or '?'}s)",
-                    )
-                for cand in fallbacks[:2]:
-                    src = cand["source"]
-                    tlog(
-                        "WARN",
-                        f"Using close fallback [{Colors.BOLD}{src}{Colors.RESET}] "
-                        f"(score={cand['_score']}, {cand['duration_str']}): {cand['raw_title']}",
-                    )
-                    try:
-                        t0 = time.perf_counter()
-                        if src == "Audius":
-                            dl_result = await download_audius_direct(cand, tmp_dir)
-                        else:
-                            dl_result = await download_soundcloud_direct(cand, tmp_dir)
-                        dl_time = time.perf_counter() - t0
-                        used_cand = cand
-                        break
-                    except Exception as err:
-                        tlog("WARN", f"Fallback [{src}] failed ({err}).")
-
-        if not dl_result or not used_cand:
-            cover_task.cancel()
-            raise RuntimeError("No matching open stream found on SoundCloud or Audius.")
-
-        filepath = dl_result["filepath"]
-        ext = dl_result["ext"]
+        filepath = raw_result["filepath"]
         file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
-        abr = f"~{int(dl_result['abr'])} kbps" if dl_result.get("abr") else "original"
+        ext = raw_result["ext"]
+        abr = f"~{int(raw_result['abr'])} kbps" if raw_result.get("abr") else "original"
 
         tlog(
             "DL",
-            f"Stream downloaded from [{Colors.BOLD}{dl_result['source']}{Colors.RESET}] "
+            f"Stream downloaded from [{Colors.BOLD}{used_candidate.get('source', 'Source')}{Colors.RESET}] "
             f"in {Colors.YELLOW}{dl_time:.2f}s{Colors.RESET} │ "
             f"Format: {Colors.CYAN}.{ext}{Colors.RESET} │ Bitrate: {abr} │ "
             f"Size: {Colors.GREEN}{file_size_mb:.2f} MB{Colors.RESET}",
         )
 
         if file_size_mb > 49.5:
-            cover_task.cancel()
             tlog("WARN", f"File exceeds Telegram limit ({file_size_mb:.2f} MB). Upload aborted.")
-            await bot.edit_message_text(
-                chat_id, progress_msg_id, "⚠️ File exceeds Telegram's 50 MB limit. Please choose another song."
-            )
+            await progress_msg.edit_text("⚠️ File exceeds Telegram's 50 MB limit. Please choose another song.")
             return
 
-        # Clean official metadata: ALWAYS prefer verified iTunes/Deezer Artist & Title -> clean search item
-        if official_meta["found"]:
-            artist = official_meta["artist"]
-            title = official_meta["title"]
-            album = official_meta.get("album") or ""
-        else:
-            artist = init_artist if init_artist != "Unknown Artist" else used_cand.get("artist", "Unknown Artist")
-            title = init_title if init_title != "Unknown Track" else used_cand.get("title", "Track")
-            album = ""
+        artist = init_artist if init_artist != "Unknown Artist" else (used_candidate.get("artist") or raw_result["artist"])
+        title = init_title if init_title != "Unknown Track" else (used_candidate.get("title") or raw_result["title"])
 
-        cover_bytes = await cover_task
-        if not cover_bytes:
-            fallback_thumb = track_data.get("thumbnail") or used_cand.get("thumbnail") or ""
-            cover_bytes = await download_image_bytes(fallback_thumb)
+        # Fetch official metadata and cover art from iTunes
+        itunes_meta = await fetch_itunes_metadata(artist, title, query_str)
+        if itunes_meta.get("artist") and itunes_meta["artist"] != "Unknown Artist":
+            artist = itunes_meta["artist"]
+        if itunes_meta.get("title") and itunes_meta["title"] != "Unknown Track":
+            title = itunes_meta["title"]
+        album = itunes_meta.get("album") or ""
+
+        cover_url = (
+            track_data.get("thumbnail")
+            or itunes_meta.get("cover_url")
+            or used_candidate.get("thumbnail")
+            or raw_result.get("thumbnail")
+        )
+        cover_bytes = await download_image_bytes(cover_url)
         cover_kb = f"{len(cover_bytes) / 1024:.1f} KB" if cover_bytes else "none"
 
         tlog(
@@ -1783,65 +1299,44 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
         if tags_ok:
             tlog("META", f"Internal tags and cover art embedded into {Colors.CYAN}.{ext}{Colors.RESET} file")
 
-        safe_filename = f"{clean_filename(f'{artist} - {title}')}.{ext}"
-        duration_val = dl_result.get("duration") or used_cand.get("duration") or ref_duration
+        safe_filename = f"{clean_filename(title)}.{ext}"
+        audio_file = FSInputFile(filepath, filename=safe_filename)
+        thumb_file = BufferedInputFile(cover_bytes, filename="cover.jpg") if cover_bytes else None
+        duration_val = raw_result.get("duration") or used_candidate.get("duration") or track_data.get("duration")
 
         send_start = time.perf_counter()
-        sent_msg = await bot.send_audio_file(
+        await bot.send_audio(
             chat_id=chat_id,
-            filepath=filepath,
-            filename=safe_filename,
+            audio=audio_file,
             performer=artist,
             title=title,
+            thumbnail=thumb_file,
             duration=int(duration_val) if duration_val else None,
-            thumbnail_bytes=cover_bytes,
         )
         send_time = time.perf_counter() - send_start
-        total_time = time.perf_counter() - total_start
 
-        # Save Telegram file_id to SQLite cache (instant re-delivery, 0 MP3 stored on disk)
-        audio_obj = sent_msg.get("audio") or {}
-        if audio_obj.get("file_id"):
-            save_cached_file_id(
-                [
-                    catalog_cache_key,
-                    text_cache_key,
-                    official_cache_key,
-                    make_track_cache_key(artist, title),
-                ],
-                audio_obj["file_id"],
-                artist,
-                title,
-                int(duration_val) if duration_val else None,
-            )
+        record_download(chat_id, artist, title, used_candidate.get("source") or "Direct")
 
         tlog(
             "SEND",
-            f"File \"{Colors.BOLD}{safe_filename}{Colors.RESET}\" delivered in "
-            f"{Colors.YELLOW}{send_time:.2f}s{Colors.RESET} (total {Colors.GREEN}{total_time:.2f}s{Colors.RESET})",
+            f"File \"{Colors.BOLD}{safe_filename}{Colors.RESET}\" delivered to chat {chat_id} in {Colors.YELLOW}{send_time:.2f}s{Colors.RESET}",
         )
-        await bot.delete_message(chat_id, progress_msg_id)
+        await progress_msg.delete()
 
     except Exception as e:
         tlog("ERROR", f"Failed to download/send track ({query_str}): {e}")
-        try:
-            await bot.edit_message_text(
-                chat_id, progress_msg_id, "❌ Failed to download this track. Please try another song."
-            )
-        except Exception:
-            pass
+        await progress_msg.edit_text("❌ Failed to download this track. Please try another song.")
     finally:
-        if os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            tlog("CLEAN", f"Temporary folder deleted from disk: {os.path.basename(tmp_dir)}")
-        gc.collect()
-        ram = get_ram_mb()
-        if ram is not None:
-            tlog("CLEAN", f"Memory usage after cleanup: {ram:.1f} MB RSS")
+        if filepath and os.path.exists(filepath):
+            try:
+                os.remove(filepath)
+                tlog("CLEAN", f"Temporary file deleted from disk: {os.path.basename(filepath)}")
+            except OSError as e:
+                tlog("WARN", f"Failed to delete temporary file: {e}")
 
 
 # =====================================================================
-# 🌐 WEB SERVER (SERVES YOUR INDEX.HTML & API ENDPOINTS — UNCHANGED)
+# 🌐 WEB SERVER (SERVES YOUR INDEX.HTML & API ENDPOINTS)
 # =====================================================================
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -1850,51 +1345,11 @@ CORS_HEADERS = {
 }
 
 
-TG_FULLSCREEN_SNIPPET = """
-<script id="tg-fs-script">
-(function () {
-  if (window.__tgFs) return;
-  window.__tgFs = true;
-  var tg = window.Telegram && window.Telegram.WebApp;
-  if (!tg) return;
-  try { tg.ready(); } catch (e) {}
-  try { tg.expand(); } catch (e) {}
-  try {
-    if (typeof tg.requestFullscreen === "function" && !tg.isFullscreen) {
-      tg.requestFullscreen();
-    }
-  } catch (e) {}
-})();
-</script>
-"""
-
-
-def inject_telegram_fullscreen(html: str) -> str:
-    """Injects clean one-shot Telegram Mini App expand/fullscreen call without altering page CSS."""
-    snippet = TG_FULLSCREEN_SNIPPET
-    if "telegram-web-app.js" not in html:
-        snippet = '<script src="https://telegram.org/js/telegram-web-app.js"></script>\n' + snippet
-    if re.search(r"</body>", html, flags=re.IGNORECASE):
-        return re.sub(r"</body>", lambda _: snippet + "\n</body>", html, count=1, flags=re.IGNORECASE)
-    return html + snippet
-
-
-async def health_handler(request: web.Request):
-    return web.json_response({"ok": True})
-
-
 async def serve_webapp_html(request: web.Request):
     tlog("API", f"GET / (serving index.html to IP: {request.remote})")
     html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
     if os.path.exists(html_path):
-        with open(html_path, "r", encoding="utf-8", errors="replace") as f:
-            html = inject_telegram_fullscreen(f.read())
-        return web.Response(
-            text=html,
-            content_type="text/html",
-            charset="utf-8",
-            headers={"Cache-Control": "no-cache"},
-        )
+        return web.FileResponse(html_path)
     tlog("WARN", "Requested index.html, but the file was not found in the bot directory!")
     return web.Response(text="index.html not found in the bot directory.", status=404)
 
@@ -1909,10 +1364,8 @@ async def api_search(request: web.Request):
     if not query:
         return web.json_response({"ok": False, "error": "Empty query"}, status=400, headers=CORS_HEADERS)
 
-    tracks = await search_tracks_async(query)
-    # Strip internal transcodings blobs from public HTTP JSON payload
-    public_tracks = [{k: v for k, v in t.items() if k != "transcodings"} for t in tracks]
-    return web.json_response({"ok": True, "results": public_tracks}, headers=CORS_HEADERS)
+    tracks = await asyncio.to_thread(search_tracks_sync, query)
+    return web.json_response({"ok": True, "results": tracks}, headers=CORS_HEADERS)
 
 
 async def api_download(request: web.Request):
@@ -1932,17 +1385,297 @@ async def api_download(request: web.Request):
             headers=CORS_HEADERS,
         )
 
-    asyncio.create_task(download_and_send_to_user(int(user_id), track, user_label="[via Mini App API]"))
+    uid = int(user_id)
+    touch_user(None, uid)
+    if is_user_banned(uid):
+        return web.json_response({"ok": False, "error": "Restricted"}, status=403, headers=CORS_HEADERS)
+    if is_maintenance_mode() and not is_admin(uid):
+        return web.json_response({"ok": False, "error": "Bot is under maintenance"}, status=503, headers=CORS_HEADERS)
+
+    asyncio.create_task(download_and_send_to_user(uid, track, user_label="[via Mini App API]"))
     return web.json_response({"ok": True, "message": "Download started!"}, headers=CORS_HEADERS)
 
 
 # =====================================================================
-# 🤖 TELEGRAM BOT UI & PAGINATION LOGIC (100% IDENTICAL TO ORIGINAL)
+# 🛡️ ADMIN PANEL HANDLERS (STRICTLY FOR ADMIN_ID = 1190151831 ONLY)
 # =====================================================================
-def build_pagination_keyboard(session_id: str, page: int) -> dict:
+@dp.message(Command("admin"))
+async def admin_command_handler(message: types.Message):
+    touch_user(message.from_user, message.chat.id)
+    if not is_admin(message.from_user):
+        return
+    ADMIN_STATE["mode"] = None
+    ADMIN_STATE["data"] = None
+    tlog("ADMIN", f"Admin {format_user(message.from_user)} opened /admin panel")
+    text, kb = build_admin_home()
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.message(lambda m: is_admin(m.from_user) and bool(ADMIN_STATE.get("mode")) and not m.web_app_data)
+async def admin_state_input_handler(message: types.Message):
+    touch_user(message.from_user, message.chat.id)
+    mode = ADMIN_STATE.get("mode")
+    text = (message.text or "").strip()
+
+    if text.lower() in ("/cancel", "скасувати"):
+        ADMIN_STATE["mode"] = None
+        ADMIN_STATE["data"] = None
+        panel_text, kb = build_admin_home()
+        await message.answer(panel_text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if mode == "await_broadcast":
+        ADMIN_STATE["mode"] = "confirm_broadcast"
+        ADMIN_STATE["data"] = {"from_chat_id": message.chat.id, "message_id": message.message_id}
+        recipients_cnt = len(get_broadcast_recipients())
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"✅ Надіслати всім ({recipients_cnt})", callback_data="adm:broadcast_go")],
+                [InlineKeyboardButton(text="❌ Скасувати", callback_data="adm:cancel")],
+            ]
+        )
+        await message.answer(
+            f"📢 <b>Підтвердження розсилки</b>\n\n"
+            f"Повідомлення вище буде скопійовано та надіслано <b>{recipients_cnt}</b> активним користувачам "
+            f"(з усіма фото/відео/форматуванням).\n\nЗапускаємо?",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        return
+
+    if mode == "await_ban_id":
+        if not text.isdigit():
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="❌ Скасувати", callback_data="adm:cancel")]]
+            )
+            await message.answer(
+                "⚠️ Введи лише числовий <b>User ID</b> (наприклад, <code>123456789</code>) або натисни Скасувати.",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            return
+        target_uid = int(text)
+        _, result_msg = toggle_user_ban(target_uid)
+        tlog("ADMIN", f"Ban toggle for ID {target_uid}: {result_msg}")
+        ADMIN_STATE["mode"] = None
+        ADMIN_STATE["data"] = None
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🚫 Ще бан/розбан", callback_data="adm:ban_menu"),
+                    InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:home"),
+                ]
+            ]
+        )
+        await message.answer(result_msg, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if mode == "await_import_json":
+        if not message.document:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="❌ Скасувати", callback_data="adm:cancel")]]
+            )
+            await message.answer(
+                "⚠️ Надішли саме файл <code>bot_users_backup.json</code> як документ або натисни Скасувати.",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            return
+        try:
+            buf = io.BytesIO()
+            await bot.download(message.document, destination=buf)
+            count = import_users_json_bytes(buf.getvalue())
+            ADMIN_STATE["mode"] = None
+            ADMIN_STATE["data"] = None
+            tlog("ADMIN", f"Restored {count} users from JSON backup")
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ В адмін-панель", callback_data="adm:home")]]
+            )
+            await message.answer(
+                f"✅ Успішно імпортовано <b>{count}</b> користувачів із бекапу!",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ В адмін-панель", callback_data="adm:home")]]
+            )
+            await message.answer(
+                f"❌ Помилка імпорту JSON: <code>{html.escape(str(e))}</code>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        return
+
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def admin_callback_handler(callback: types.CallbackQuery):
+    touch_user(callback.from_user, callback.message.chat.id if callback.message else None)
+    if not is_admin(callback.from_user):
+        await callback.answer()
+        return
+
+    data = callback.data or ""
+    msg = callback.message
+
+    if data in ("adm:home", "adm:cancel"):
+        ADMIN_STATE["mode"] = None
+        ADMIN_STATE["data"] = None
+        text, kb = build_admin_home()
+        try:
+            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest:
+            pass
+        await callback.answer("Оновлено" if data == "adm:home" else "Скасовано")
+        return
+
+    if data == "adm:stats":
+        text, kb = build_admin_stats()
+        try:
+            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest:
+            pass
+        await callback.answer()
+        return
+
+    if data == "adm:top":
+        text, kb = build_admin_top()
+        try:
+            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest:
+            pass
+        await callback.answer()
+        return
+
+    if data.startswith("adm:users:"):
+        page = int(data.split(":")[2])
+        text, kb = build_admin_users_page(page)
+        try:
+            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest:
+            pass
+        await callback.answer()
+        return
+
+    if data == "adm:broadcast":
+        if BROADCAST_RUNNING:
+            await callback.answer("⏳ Попередня розсилка ще триває!", show_alert=True)
+            return
+        ADMIN_STATE["mode"] = "await_broadcast"
+        ADMIN_STATE["data"] = None
+        cnt = len(get_broadcast_recipients())
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Скасувати", callback_data="adm:cancel")]]
+        )
+        await msg.edit_text(
+            f"📢 <b>НОВА РОЗСИЛКА</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Активних отримувачів: <b>{cnt}</b>\n\n"
+            f"Надішли зараз у чат повідомлення, яке хочеш розіслати "
+            f"(текст, фото з підписом, відео, аудіо або пересланий пост).\n"
+            f"Після цього я запитаю підтвердження.",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    if data == "adm:broadcast_go":
+        if BROADCAST_RUNNING:
+            await callback.answer("⏳ Розсилка вже запущена!", show_alert=True)
+            return
+        bdata = ADMIN_STATE.get("data")
+        if ADMIN_STATE.get("mode") != "confirm_broadcast" or not isinstance(bdata, dict):
+            await callback.answer("⚠️ Сесія розсилки застаріла.", show_alert=True)
+            return
+        ADMIN_STATE["mode"] = None
+        ADMIN_STATE["data"] = None
+        await msg.edit_text("📢 <b>Запускаю розсилку...</b>", parse_mode="HTML")
+        await callback.answer("🚀 Розсилку запущено!")
+        asyncio.create_task(run_broadcast(msg.chat.id, bdata["from_chat_id"], bdata["message_id"], msg.message_id))
+        return
+
+    if data == "adm:ban_menu":
+        ADMIN_STATE["mode"] = "await_ban_id"
+        ADMIN_STATE["data"] = None
+        text, kb = build_admin_ban_menu()
+        await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+        return
+
+    if data == "adm:toggle_maint":
+        new_val = "0" if is_maintenance_mode() else "1"
+        set_setting("maintenance", new_val)
+        tlog("ADMIN", f"Maintenance mode set to {'ON' if new_val == '1' else 'OFF'}")
+        text, kb = build_admin_home()
+        try:
+            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest:
+            pass
+        await callback.answer("🔴 Тех. перерву УВІМКНЕНО" if new_val == "1" else "🟢 Тех. перерву ВИМКНЕНО")
+        return
+
+    if data == "adm:backup_menu":
+        ADMIN_STATE["mode"] = None
+        ADMIN_STATE["data"] = None
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📥 Завантажити бекап (JSON)", callback_data="adm:export")],
+                [InlineKeyboardButton(text="📤 Відновити базу з JSON", callback_data="adm:import")],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:home")],
+            ]
+        )
+        await msg.edit_text(
+            "💾 <b>БЕКАП ТА ВІДНОВЛЕННЯ БАЗИ КОРИСТУВАЧІВ</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "На безкоштовному Render диск очищається після редеплою.\n"
+            "Ти можеш у будь-який момент зберегти <code>bot_users_backup.json</code> "
+            "і потім одним файлом відновити всіх користувачів після оновлення бота.",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    if data == "adm:export":
+        await callback.answer("📦 Готую бекап...")
+        raw_json, cnt = export_users_json_bytes()
+        fname = f"bot_users_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
+        doc = BufferedInputFile(raw_json, filename=fname)
+        await bot.send_document(
+            chat_id=msg.chat.id,
+            document=doc,
+            caption=f"💾 Бекап бази користувачів: <b>{cnt}</b> записів.",
+            parse_mode="HTML",
+        )
+        tlog("ADMIN", f"Exported {cnt} users to {fname}")
+        return
+
+    if data == "adm:import":
+        ADMIN_STATE["mode"] = "await_import_json"
+        ADMIN_STATE["data"] = None
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Скасувати", callback_data="adm:cancel")]]
+        )
+        await msg.edit_text(
+            "📤 <b>ВІДНОВЛЕННЯ З БЕКАПУ</b>\n\n"
+            "Надішли сюди файл <code>bot_users_backup_*.json</code> як документ.",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    await callback.answer()
+
+
+# =====================================================================
+# 🤖 TELEGRAM BOT & PAGINATION LOGIC
+# =====================================================================
+def build_pagination_keyboard(session_id: str, page: int) -> InlineKeyboardMarkup:
     session = SEARCH_CACHE.get(session_id)
     if not session:
-        return {"inline_keyboard": []}
+        return InlineKeyboardMarkup(inline_keyboard=[])
 
     tracks = session["tracks"]
     total_pages = max(1, (len(tracks) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
@@ -1952,41 +1685,48 @@ def build_pagination_keyboard(session_id: str, page: int) -> dict:
     end_idx = start_idx + ITEMS_PER_PAGE
     page_tracks = tracks[start_idx:end_idx]
 
-    rows = []
+    builder = InlineKeyboardBuilder()
+
     for idx, track in enumerate(page_tracks, start=start_idx):
         dur_str = format_duration(track.get("duration"))
         btn_text = f"🎵 {track['artist']} — {track['title']} ({dur_str})"
         if len(btn_text) > 55:
             btn_text = btn_text[:52] + "..."
-        rows.append([{"text": btn_text, "callback_data": f"dl:{session_id}:{idx}"}])
+
+        builder.row(
+            InlineKeyboardButton(
+                text=btn_text,
+                callback_data=f"dl:{session_id}:{idx}",
+            )
+        )
 
     nav_buttons = []
     if page > 0:
-        nav_buttons.append({"text": "⬅️", "callback_data": f"page:{session_id}:{page - 1}"})
+        nav_buttons.append(InlineKeyboardButton(text="⬅️", callback_data=f"page:{session_id}:{page - 1}"))
     else:
-        nav_buttons.append({"text": "⏹", "callback_data": "noop"})
+        nav_buttons.append(InlineKeyboardButton(text="⏹", callback_data="noop"))
 
-    nav_buttons.append({"text": f"📄 {page + 1}/{total_pages}", "callback_data": "noop"})
+    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data="noop"))
 
     if page < total_pages - 1:
-        nav_buttons.append({"text": "➡️", "callback_data": f"page:{session_id}:{page + 1}"})
+        nav_buttons.append(InlineKeyboardButton(text="➡️", callback_data=f"page:{session_id}:{page + 1}"))
     else:
-        nav_buttons.append({"text": "⏹", "callback_data": "noop"})
+        nav_buttons.append(InlineKeyboardButton(text="⏹", callback_data="noop"))
 
-    rows.append(nav_buttons)
-    return {"inline_keyboard": rows}
+    builder.row(*nav_buttons)
+    return builder.as_markup()
 
 
-async def run_chat_search(chat_id: int, user: dict | None, query: str, source_tag: str = "USER"):
-    tlog(source_tag, f"{format_user(user)} ➔ Search: \"{Colors.YELLOW}{query}{Colors.RESET}\"")
+async def run_chat_search(message: types.Message, query: str, source_tag: str = "USER"):
+    increment_user_searches(message.from_user.id if message.from_user else message.chat.id)
+    tlog(source_tag, f"{format_user(message.from_user)} ➔ Search: \"{Colors.YELLOW}{query}{Colors.RESET}\"")
     cleanup_cache()
-    status_msg = await bot.send_message(chat_id, f"🔎 Searching: {query}...")
-    status_msg_id = status_msg["message_id"]
+    status_msg = await message.answer(f"🔎 Searching: {query}...")
 
-    tracks = await search_tracks_async(query)
+    tracks = await asyncio.to_thread(search_tracks_sync, query)
     if not tracks:
         tlog("WARN", f"No results found for query \"{query}\".")
-        await bot.edit_message_text(chat_id, status_msg_id, "❌ Nothing found. Try a different query.")
+        await status_msg.edit_text("❌ Nothing found. Try a different query.")
         return
 
     session_id = uuid.uuid4().hex[:8]
@@ -2004,176 +1744,179 @@ async def run_chat_search(chat_id: int, user: dict | None, query: str, source_ta
     )
 
     keyboard = build_pagination_keyboard(session_id, page=0)
-    await bot.edit_message_text(
-        chat_id,
-        status_msg_id,
+    await status_msg.edit_text(
         f"🎧 Results for \"{query}\".\nSelect a song from the list:",
         reply_markup=keyboard,
     )
 
 
-async def handle_message(msg: dict):
-    chat_id = msg["chat"]["id"]
-    user = msg.get("from")
-
-    # 1. Mini App web_app_data
-    web_app_data = msg.get("web_app_data")
-    if web_app_data:
-        await bot.delete_message(chat_id, msg["message_id"])
-        raw_data = (web_app_data.get("data") or "").strip()
-        user_label = format_user(user)
-        tlog("WEBAPP", f"Direct download requested from Mini App by {user_label}: \"{Colors.YELLOW}{raw_data}{Colors.RESET}\"")
-        try:
-            payload = json.loads(raw_data)
-            if isinstance(payload, dict):
-                asyncio.create_task(download_and_send_to_user(chat_id, payload, user_label=user_label))
-                return
-        except json.JSONDecodeError:
-            pass
-        if raw_data:
-            artist, title = extract_artist_and_title({"title": raw_data}, raw_data)
-            asyncio.create_task(
-                download_and_send_to_user(
-                    chat_id, {"query": raw_data, "artist": artist, "title": title}, user_label=user_label
-                )
-            )
+@dp.message(CommandStart())
+async def start_handler(message: types.Message):
+    touch_user(message.from_user, message.chat.id)
+    uid = message.from_user.id if message.from_user else message.chat.id
+    if is_user_banned(uid):
+        await message.answer("🚫 You have been restricted from using this bot.")
+        return
+    if is_maintenance_mode() and not is_admin(uid):
+        await message.answer("🛠 Bot is currently under maintenance. Please try again later.")
         return
 
-    text = (msg.get("text") or "").strip()
-    if not text:
+    tlog("USER", f"{format_user(message.from_user)} triggered /start")
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🎧 Open Visual Search", web_app=WebAppInfo(url=WEBAPP_URL))]
+        ],
+        resize_keyboard=True,
+    )
+    await message.answer(
+        "Hi! Send me a song or artist name in the chat, or open the visual search using the button below.",
+        reply_markup=kb,
+    )
+
+
+@dp.message(F.web_app_data)
+async def web_app_data_handler(message: types.Message):
+    """Immediately deletes the service message and downloads the song selected in the Mini App."""
+    touch_user(message.from_user, message.chat.id)
+    uid = message.from_user.id if message.from_user else message.chat.id
+    try:
+        await message.delete()
+    except Exception as e:
+        tlog("WARN", f"Could not delete service message: {e}")
+
+    if is_user_banned(uid):
+        await bot.send_message(message.chat.id, "🚫 You have been restricted from using this bot.")
+        return
+    if is_maintenance_mode() and not is_admin(uid):
+        await bot.send_message(message.chat.id, "🛠 Bot is currently under maintenance. Please try again later.")
         return
 
-    # 2. /start command
-    if text == "/start" or text.startswith("/start "):
-        tlog("USER", f"{format_user(user)} triggered /start")
-        kb = {
-            "keyboard": [[{"text": "🎧 Open Visual Search", "web_app": {"url": WEBAPP_URL}}]],
-            "resize_keyboard": True,
+    raw_data = message.web_app_data.data.strip()
+    user_label = format_user(message.from_user)
+    tlog("WEBAPP", f"Direct download requested from Mini App by {user_label}: \"{Colors.YELLOW}{raw_data}{Colors.RESET}\"")
+
+    try:
+        payload = json.loads(raw_data)
+        if isinstance(payload, dict):
+            await download_and_send_to_user(message.chat.id, payload, user_label=user_label)
+            return
+    except json.JSONDecodeError:
+        pass
+
+    if raw_data:
+        artist, title = extract_artist_and_title({"title": raw_data}, raw_data)
+        track_info = {
+            "query": raw_data,
+            "artist": artist,
+            "title": title,
         }
-        await bot.send_message(
-            chat_id,
-            "Hi! Send me a song or artist name in the chat, or open the visual search using the button below.",
-            reply_markup=kb,
-        )
+        await download_and_send_to_user(message.chat.id, track_info, user_label=user_label)
+
+
+@dp.message(F.text)
+async def search_handler(message: types.Message):
+    touch_user(message.from_user, message.chat.id)
+    uid = message.from_user.id if message.from_user else message.chat.id
+    if is_user_banned(uid):
+        await message.answer("🚫 You have been restricted from using this bot.")
+        return
+    if is_maintenance_mode() and not is_admin(uid):
+        await message.answer("🛠 Bot is currently under maintenance. Please try again later.")
         return
 
-    if text.startswith("/"):
+    query = message.text.strip()
+    if query.startswith("/"):
+        return
+    await run_chat_search(message, query, source_tag="USER")
+
+
+@dp.callback_query(F.data == "noop")
+async def noop_callback(callback: types.CallbackQuery):
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("page:"))
+async def page_callback(callback: types.CallbackQuery):
+    touch_user(callback.from_user, callback.message.chat.id if callback.message else None)
+    uid = callback.from_user.id if callback.from_user else None
+    if is_user_banned(uid):
+        await callback.answer("🚫 Access restricted.", show_alert=True)
+        return
+    if is_maintenance_mode() and not is_admin(uid):
+        await callback.answer("🛠 Bot is under maintenance.", show_alert=True)
         return
 
-    # 3. Chat search
-    asyncio.create_task(run_chat_search(chat_id, user, text, source_tag="USER"))
+    _, session_id, page_str = callback.data.split(":")
+    session = SEARCH_CACHE.get(session_id)
 
-
-async def handle_callback(cb: dict):
-    cb_id = cb["id"]
-    data = cb.get("data") or ""
-    user = cb.get("from")
-    msg = cb.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
-    msg_id = msg.get("message_id")
-
-    if data == "noop":
-        await bot.answer_callback_query(cb_id)
+    if not session:
+        tlog("WARN", f"{format_user(callback.from_user)} tried to flip page on expired session [{session_id}]")
+        await callback.answer("⚠️ This search has expired. Please enter the song name again.", show_alert=True)
         return
 
-    if data.startswith("page:"):
-        _, session_id, page_str = data.split(":")
-        session = SEARCH_CACHE.get(session_id)
-        if not session:
-            tlog("WARN", f"{format_user(user)} tried to flip page on expired session [{session_id}]")
-            await bot.answer_callback_query(
-                cb_id, "⚠️ This search has expired. Please enter the song name again.", show_alert=True
-            )
-            return
+    page = int(page_str)
+    total_pages = max(1, (len(session["tracks"]) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+    tlog(
+        "PAGE",
+        f"{format_user(callback.from_user)} browsing session [{Colors.CYAN}{session_id}{Colors.RESET}] "
+        f"➔ Page {Colors.BOLD}{page + 1}/{total_pages}{Colors.RESET}",
+    )
 
-        page = int(page_str)
-        total_pages = max(1, (len(session["tracks"]) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
-        tlog(
-            "PAGE",
-            f"{format_user(user)} browsing session [{Colors.CYAN}{session_id}{Colors.RESET}] "
-            f"➔ Page {Colors.BOLD}{page + 1}/{total_pages}{Colors.RESET}",
-        )
-        keyboard = build_pagination_keyboard(session_id, page=page)
-        await bot.edit_message_reply_markup(chat_id, msg_id, keyboard)
-        await bot.answer_callback_query(cb_id)
+    keyboard = build_pagination_keyboard(session_id, page=page)
+    await callback.message.edit_reply_markup(reply_markup=keyboard)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dl:"))
+async def download_callback(callback: types.CallbackQuery):
+    touch_user(callback.from_user, callback.message.chat.id if callback.message else None)
+    uid = callback.from_user.id if callback.from_user else None
+    if is_user_banned(uid):
+        await callback.answer("🚫 Access restricted.", show_alert=True)
+        return
+    if is_maintenance_mode() and not is_admin(uid):
+        await callback.answer("🛠 Bot is under maintenance.", show_alert=True)
         return
 
-    if data.startswith("dl:"):
-        _, session_id, idx_str = data.split(":")
-        session = SEARCH_CACHE.get(session_id)
-        if not session:
-            tlog("WARN", f"{format_user(user)} clicked a track in expired session [{session_id}]")
-            await bot.answer_callback_query(
-                cb_id, "⚠️ This search has expired. Please enter the song name again.", show_alert=True
-            )
-            return
+    _, session_id, idx_str = callback.data.split(":")
+    session = SEARCH_CACHE.get(session_id)
 
-        idx = int(idx_str)
-        tracks = session["tracks"]
-        if idx < 0 or idx >= len(tracks):
-            await bot.answer_callback_query(cb_id, "❌ Track not found.", show_alert=True)
-            return
+    if not session:
+        tlog("WARN", f"{format_user(callback.from_user)} clicked a track in expired session [{session_id}]")
+        await callback.answer("⚠️ This search has expired. Please enter the song name again.", show_alert=True)
+        return
 
-        selected_track = tracks[idx]
-        tlog(
-            "USER",
-            f"{format_user(user)} selected track #{idx + 1} in session [{Colors.CYAN}{session_id}{Colors.RESET}]",
-        )
-        await bot.answer_callback_query(cb_id, "⏳ Starting download...")
-        asyncio.create_task(
-            download_and_send_to_user(chat_id, selected_track, user_label=format_user(user))
-        )
+    idx = int(idx_str)
+    tracks = session["tracks"]
+    if idx < 0 or idx >= len(tracks):
+        await callback.answer("❌ Track not found.", show_alert=True)
+        return
 
-
-async def polling_loop():
-    """Resilient Telegram Long-Polling loop over aiohttp (auto-recovers from transient resets)."""
-    offset: int | None = None
-    while True:
-        try:
-            updates = await bot.get_updates(offset=offset, timeout=25)
-            for upd in updates:
-                offset = upd["update_id"] + 1
-                try:
-                    if "message" in upd:
-                        await handle_message(upd["message"])
-                    elif "callback_query" in upd:
-                        await handle_callback(upd["callback_query"])
-                except Exception as e:
-                    tlog("ERROR", f"Update handler error: {e}")
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            tlog("WARN", f"Telegram polling error ({e}). Reconnecting in 3s...")
-            await asyncio.sleep(3)
+    selected_track = tracks[idx]
+    tlog(
+        "USER",
+        f"{format_user(callback.from_user)} selected track #{idx + 1} in session [{Colors.CYAN}{session_id}{Colors.RESET}]",
+    )
+    await callback.answer("⏳ Starting download...")
+    await download_and_send_to_user(
+        callback.message.chat.id,
+        selected_track,
+        user_label=format_user(callback.from_user),
+    )
 
 
 async def main():
-    if not BOT_TOKEN:
-        tlog("ERROR", "BOT_TOKEN environment variable is empty!")
-        sys.exit(1)
+    init_admin_db()
 
-    init_file_cache()
-
-    # Clean leftover temp downloads (keep hidden .file_cache.sqlite3)
-    tmp_root = os.path.join(DOWNLOAD_DIR, ".tmp")
-    if os.path.exists(tmp_root):
-        shutil.rmtree(tmp_root, ignore_errors=True)
+    # Clean up any leftover temporary files on startup
     for f in os.listdir(DOWNLOAD_DIR):
-        if f.startswith("."):
-            continue
-        p = os.path.join(DOWNLOAD_DIR, f)
         try:
-            if os.path.isfile(p):
-                os.remove(p)
+            os.remove(os.path.join(DOWNLOAD_DIR, f))
         except OSError:
             pass
 
-    await bot.start()
-    asyncio.create_task(get_sc_client_id())
-
     app = web.Application()
     app.router.add_get("/", serve_webapp_html)
-    app.router.add_get("/health", health_handler)
     app.router.add_route("OPTIONS", "/api/search", handle_options)
     app.router.add_route("OPTIONS", "/api/download", handle_options)
     app.router.add_get("/api/search", api_search)
@@ -2189,11 +1932,7 @@ async def main():
     tlog("SYSTEM", "Web server and Telegram Long-Polling started. Listening for events...")
 
     await bot.delete_webhook(drop_pending_updates=True)
-    try:
-        await polling_loop()
-    finally:
-        await runner.cleanup()
-        await bot.close()
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
