@@ -2,125 +2,1382 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>Music Search & Artists</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <style>
-        /* ЧЕРВОНО-ЧОРНИЙ ГРАДІЄНТНИЙ ФОН У СТИЛІ АВАТАРКИ */
-        body { 
-            background-color: #070102;
-            background-image: 
-                radial-gradient(circle at top left, #9e0b22 0%, rgba(90, 6, 20, 0.45) 45%, transparent 75%), 
-                radial-gradient(circle at bottom right, #5c0614 0%, rgba(40, 2, 8, 0.5) 50%, transparent 80%);
-            background-attachment: fixed;
-            color: #ffffff; 
-            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", Roboto, Helvetica, Arial, sans-serif; 
-            margin: 0; padding: 0; -webkit-font-smoothing: antialiased; user-select: none; -webkit-tap-highlight-color: transparent; 
+        :root {
+            --bg-obsidian: #050102;
+            --accent: #ff2344;
+            --accent-bright: #ff4560;
+            --accent-deep: #9e0b22;
+            --accent-glow: rgba(255, 35, 68, 0.45);
+            
+            /* Liquid Glass Tokens */
+            --glass-bg: linear-gradient(145deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.03) 45%, rgba(255, 35, 68, 0.06) 100%);
+            --glass-bg-strong: linear-gradient(145deg, rgba(38, 12, 18, 0.72) 0%, rgba(16, 4, 8, 0.82) 100%);
+            --glass-border: rgba(255, 255, 255, 0.14);
+            --glass-border-subtle: rgba(255, 255, 255, 0.08);
+            --glass-specular: inset 0 1px 0.5px rgba(255, 255, 255, 0.28), inset 0 -1px 8px rgba(255, 35, 68, 0.08);
+            --glass-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+
+            --text-primary: #ffffff;
+            --text-secondary: rgba(248, 232, 236, 0.64);
+            --text-muted: rgba(248, 232, 236, 0.38);
+
+            --safe-top: env(safe-area-inset-top, 0px);
+            --safe-bottom: env(safe-area-inset-bottom, 0px);
         }
-        input[type="text"] { user-select: auto; }
-        .page { display: none; padding-bottom: 80px; }
-        .page.active { display: block; }
-        
-        /* Скляний ефект для хедера */
-        .header { position: sticky; top: 0; background: rgba(15, 2, 5, 0.65); backdrop-filter: blur(25px); -webkit-backdrop-filter: blur(25px); padding: 16px; z-index: 100; border-bottom: 1px solid rgba(255,255,255,0.06); }
-        .search-container { display: flex; gap: 12px; }
-        .search-box { background-color: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; display: flex; align-items: center; padding: 12px 16px; flex-grow: 1; }
-        .search-box input { background: transparent; border: none; color: white; font-size: 16px; width: 100%; outline: none; }
-        .search-box input::placeholder { color: rgba(255,255,255,0.5); }
-        .search-btn { background-color: rgba(220, 20, 50, 0.35); border: 1px solid rgba(255, 80, 100, 0.2); color: white; border-radius: 12px; padding: 0 20px; font-weight: 600; cursor: pointer; font-size: 15px; backdrop-filter: blur(10px); transition: 0.2s; }
-        .search-btn:active { background-color: rgba(220, 20, 50, 0.55); }
-        
-        .section-title { font-size: 22px; font-weight: 700; margin: 24px 16px 12px 16px; }
-        .list-container { padding: 0 16px; display: flex; flex-direction: column; gap: 8px; }
-        
-        /* Скляні картки */
-        .item-card { display: flex; align-items: center; padding: 10px; border-radius: 14px; background: rgba(255, 255, 255, 0.05); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.03); cursor: pointer; transition: all 0.2s; }
-        .item-card:active { background: rgba(255, 255, 255, 0.12); transform: scale(0.97); }
-        .track-cover { width: 54px; height: 54px; border-radius: 10px; margin-right: 14px; object-fit: cover; }
-        
-        /* Горизонтальні артисти */
-        .artists-scroll-h { display: flex; overflow-x: auto; gap: 16px; padding: 0 16px 10px 16px; scroll-behavior: smooth; }
+
+        * {
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            background-color: var(--bg-obsidian);
+            color: var(--text-primary);
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            user-select: none;
+            overflow-x: hidden;
+            min-height: 100vh;
+        }
+
+        input[type="text"] {
+            user-select: auto;
+            font-family: inherit;
+        }
+
+        /* =========================================
+           AMBIENT LIQUID MESH BACKGROUND
+           ========================================= */
+        .ambient-canvas {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            overflow: hidden;
+            pointer-events: none;
+            background: #050102;
+        }
+
+        .orb {
+            position: absolute;
+            border-radius: 50%;
+            filter: blur(85px);
+            opacity: 0.65;
+            will-change: transform;
+        }
+
+        .orb-1 {
+            width: 340px;
+            height: 340px;
+            top: -110px;
+            left: -90px;
+            background: radial-gradient(circle, #c80e2c 0%, #680515 55%, transparent 80%);
+            animation: floatOrb1 16s ease-in-out infinite alternate;
+        }
+
+        .orb-2 {
+            width: 300px;
+            height: 300px;
+            bottom: -90px;
+            right: -100px;
+            background: radial-gradient(circle, #910920 0%, #3d030d 60%, transparent 85%);
+            animation: floatOrb2 20s ease-in-out infinite alternate;
+        }
+
+        .orb-3 {
+            width: 220px;
+            height: 220px;
+            top: 42%;
+            right: -60px;
+            background: radial-gradient(circle, rgba(255, 35, 68, 0.35) 0%, transparent 75%);
+            animation: floatOrb3 14s ease-in-out infinite alternate;
+        }
+
+        /* Subtle film grain to prevent gradient banding */
+        .ambient-noise {
+            position: fixed;
+            inset: 0;
+            z-index: 1;
+            pointer-events: none;
+            opacity: 0.035;
+            background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+        }
+
+        @keyframes floatOrb1 {
+            0% { transform: translate(0, 0) scale(1); }
+            100% { transform: translate(40px, 35px) scale(1.12); }
+        }
+        @keyframes floatOrb2 {
+            0% { transform: translate(0, 0) scale(1); }
+            100% { transform: translate(-35px, -45px) scale(1.15); }
+        }
+        @keyframes floatOrb3 {
+            0% { transform: translate(0, 0) scale(0.95); }
+            100% { transform: translate(-30px, 40px) scale(1.1); }
+        }
+
+        /* =========================================
+           PAGES & TRANSITIONS
+           ========================================= */
+        .page {
+            display: none;
+            position: relative;
+            z-index: 2;
+            min-height: 100vh;
+            padding-bottom: calc(110px + var(--safe-bottom));
+        }
+
+        .page.active {
+            display: block;
+            animation: pageEnter 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+
+        @keyframes pageEnter {
+            from {
+                opacity: 0;
+                transform: translateY(10px) scale(0.992);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        /* =========================================
+           APPLE MUSIC LIQUID GLASS HEADER
+           ========================================= */
+        .header {
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            padding: calc(14px + var(--safe-top)) 16px 14px 16px;
+            background: linear-gradient(180deg, rgba(8, 1, 3, 0.86) 0%, rgba(8, 1, 3, 0.58) 78%, rgba(8, 1, 3, 0) 100%);
+            backdrop-filter: blur(26px) saturate(180%);
+            -webkit-backdrop-filter: blur(26px) saturate(180%);
+        }
+
+        .header-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 12px;
+            padding: 0 2px;
+        }
+
+        .app-title {
+            font-size: 32px;
+            font-weight: 800;
+            letter-spacing: -0.035em;
+            margin: 0;
+            line-height: 1.05;
+            background: linear-gradient(180deg, #ffffff 25%, rgba(255, 215, 222, 0.82) 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .brand-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 11px;
+            border-radius: 999px;
+            background: var(--glass-bg);
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--glass-specular);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            color: rgba(255, 255, 255, 0.85);
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+        }
+
+        .brand-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--accent);
+            box-shadow: 0 0 10px var(--accent), 0 0 4px #fff;
+            animation: pulseDot 2.2s ease-in-out infinite;
+        }
+
+        @keyframes pulseDot {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.55; transform: scale(0.85); }
+        }
+
+        /* Liquid Glass Search Capsule */
+        .search-container {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .search-box {
+            flex-grow: 1;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            height: 48px;
+            padding: 0 14px;
+            border-radius: 18px;
+            background: linear-gradient(145deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.04) 100%);
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--glass-specular), 0 8px 24px rgba(0, 0, 0, 0.35);
+            backdrop-filter: blur(28px) saturate(190%);
+            -webkit-backdrop-filter: blur(28px) saturate(190%);
+            transition: border-color 0.25s ease, box-shadow 0.25s ease, background 0.25s ease;
+        }
+
+        .search-box:focus-within {
+            border-color: rgba(255, 55, 85, 0.6);
+            background: linear-gradient(145deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 35, 68, 0.08) 100%);
+            box-shadow: var(--glass-specular), 0 0 0 3px rgba(255, 35, 68, 0.18), 0 10px 28px rgba(0, 0, 0, 0.45);
+        }
+
+        .search-icon {
+            width: 18px;
+            height: 18px;
+            color: rgba(255, 255, 255, 0.55);
+            flex-shrink: 0;
+            transition: color 0.2s;
+        }
+
+        .search-box:focus-within .search-icon {
+            color: var(--accent-bright);
+        }
+
+        .search-box input {
+            background: transparent;
+            border: none;
+            color: #fff;
+            font-size: 16px;
+            font-weight: 500;
+            width: 100%;
+            outline: none;
+            caret-color: var(--accent);
+        }
+
+        .search-box input::placeholder {
+            color: rgba(255, 255, 255, 0.42);
+            font-weight: 400;
+        }
+
+        .clear-btn {
+            display: none;
+            align-items: center;
+            justify-content: center;
+            width: 22px;
+            height: 22px;
+            border-radius: 50%;
+            border: none;
+            background: rgba(255, 255, 255, 0.18);
+            color: #fff;
+            font-size: 13px;
+            cursor: pointer;
+            flex-shrink: 0;
+            padding: 0;
+            transition: transform 0.15s, background 0.15s;
+        }
+
+        .clear-btn.visible { display: flex; }
+        .clear-btn:active { transform: scale(0.85); background: rgba(255, 255, 255, 0.3); }
+
+        .search-btn {
+            height: 48px;
+            padding: 0 20px;
+            border-radius: 18px;
+            border: 1px solid rgba(255, 110, 130, 0.42);
+            background: linear-gradient(155deg, #ff2e4c 0%, #c80e2b 100%);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.45), 0 8px 22px rgba(220, 18, 50, 0.42);
+            color: #fff;
+            font-size: 15px;
+            font-weight: 700;
+            letter-spacing: -0.01em;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), filter 0.18s, box-shadow 0.18s;
+        }
+
+        .search-btn:active {
+            transform: scale(0.93);
+            filter: brightness(1.1);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.35), 0 4px 12px rgba(220, 18, 50, 0.5);
+        }
+
+        /* =========================================
+           SECTION HEADERS
+           ========================================= */
+        .section-header {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            margin: 22px 18px 12px 18px;
+        }
+
+        .section-title {
+            font-size: 21px;
+            font-weight: 800;
+            letter-spacing: -0.025em;
+            margin: 0;
+            color: #fff;
+        }
+
+        .section-meta {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--accent-bright);
+            opacity: 0.9;
+        }
+
+        /* =========================================
+           EMPTY / DISCOVER STATE
+           ========================================= */
+        .empty-state {
+            padding: 36px 18px 24px 18px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            text-align: center;
+        }
+
+        .hero-orb-card {
+            width: 100%;
+            max-width: 420px;
+            padding: 30px 22px;
+            border-radius: 28px;
+            background: var(--glass-bg);
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--glass-specular), var(--glass-shadow);
+            backdrop-filter: blur(30px) saturate(180%);
+            -webkit-backdrop-filter: blur(30px) saturate(180%);
+            position: relative;
+            overflow: hidden;
+        }
+
+        .hero-orb-card::before {
+            content: "";
+            position: absolute;
+            top: -50%;
+            left: -20%;
+            width: 140%;
+            height: 100%;
+            background: radial-gradient(ellipse at center, rgba(255, 35, 68, 0.22) 0%, transparent 65%);
+            pointer-events: none;
+        }
+
+        .music-emblem {
+            width: 68px;
+            height: 68px;
+            margin: 0 auto 16px auto;
+            border-radius: 22px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: linear-gradient(145deg, #ff3352 0%, #9b0820 100%);
+            border: 1px solid rgba(255, 160, 175, 0.45);
+            box-shadow: inset 0 1.5px 2px rgba(255, 255, 255, 0.55), 0 14px 30px rgba(255, 35, 68, 0.42);
+            position: relative;
+        }
+
+        .music-emblem svg {
+            width: 34px;
+            height: 34px;
+            color: #fff;
+            filter: drop-shadow(0 2px 6px rgba(0,0,0,0.35));
+        }
+
+        .empty-title {
+            font-size: 20px;
+            font-weight: 800;
+            letter-spacing: -0.02em;
+            margin: 0 0 6px 0;
+        }
+
+        .empty-desc {
+            font-size: 14px;
+            line-height: 1.45;
+            color: var(--text-secondary);
+            margin: 0 0 22px 0;
+        }
+
+        .quick-chips {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 8px;
+            position: relative;
+            z-index: 2;
+        }
+
+        .chip {
+            padding: 8px 14px;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.07);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+            color: rgba(255, 255, 255, 0.9);
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: transform 0.16s, background 0.16s, border-color 0.16s;
+        }
+
+        .chip:active {
+            transform: scale(0.93);
+            background: rgba(255, 35, 68, 0.28);
+            border-color: rgba(255, 80, 105, 0.5);
+        }
+
+        /* =========================================
+           ARTISTS CAROUSEL (APPLE MUSIC STYLE)
+           ========================================= */
+        .artists-scroll-h {
+            display: flex;
+            overflow-x: auto;
+            gap: 14px;
+            padding: 6px 16px 12px 16px;
+            scroll-behavior: smooth;
+            scroll-snap-type: x proximity;
+            -webkit-overflow-scrolling: touch;
+        }
+
         .artists-scroll-h::-webkit-scrollbar { display: none; }
-        .artist-card-h { display: flex; flex-direction: column; align-items: center; width: 90px; flex-shrink: 0; cursor: pointer; gap: 8px; transition: transform 0.2s; }
-        .artist-card-h:active { transform: scale(0.95); }
-        .artist-card-h img { width: 90px; height: 90px; border-radius: 50%; object-fit: cover; border: 2px solid rgba(255,255,255,0.1); box-shadow: 0 8px 16px rgba(0,0,0,0.3); }
-        .artist-card-h p { font-size: 13px; font-weight: 600; text-align: center; margin: 0; width: 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-        
-        .item-info { flex-grow: 1; overflow: hidden; display: flex; flex-direction: column; gap: 4px; }
-        .item-title { font-size: 16px; font-weight: 600; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .item-subtitle { font-size: 14px; color: #b5a8ab; margin: 0; }
-        
-        .hero-section { position: relative; height: 300px; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; padding: 20px; overflow: hidden; }
-        .hero-bg { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background-size: cover; background-position: center; filter: blur(30px) brightness(0.4); transform: scale(1.2); z-index: 1; }
-        .hero-content { position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
-        .profile-avatar { width: 130px; height: 130px; border-radius: 50%; object-fit: cover; border: 3px solid rgba(255,255,255,0.15); box-shadow: 0 10px 20px rgba(0,0,0,0.5); }
-        .album-cover-large { width: 150px; height: 150px; border-radius: 12px; object-fit: cover; border: 1px solid rgba(255,255,255,0.1); box-shadow: 0 10px 20px rgba(0,0,0,0.5); }
-        .hero-title { font-size: 28px; font-weight: 800; margin: 0; text-shadow: 0 2px 10px rgba(0,0,0,0.5); }
-        .hero-subtitle { font-size: 16px; color: #e5e5ea; font-weight: 600; margin: 0; }
-        
-        .back-btn { position: absolute; top: 16px; left: 16px; z-index: 10; background: rgba(0,0,0,0.4); backdrop-filter: blur(15px); -webkit-backdrop-filter: blur(15px); color: white; border: 1px solid rgba(255,255,255,0.1); padding: 10px 18px; border-radius: 500px; font-size: 15px; font-weight: 600; cursor: pointer; transition: 0.2s; }
-        .back-btn:active { background: rgba(0,0,0,0.6); }
-        
-        .albums-scroll { display: flex; overflow-x: auto; gap: 16px; padding: 0 16px 20px 16px; scroll-behavior: smooth; }
+
+        .artist-card-h {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            width: 96px;
+            flex-shrink: 0;
+            cursor: pointer;
+            gap: 9px;
+            scroll-snap-align: start;
+            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        .artist-card-h:active {
+            transform: scale(0.92);
+        }
+
+        .artist-avatar-ring {
+            position: relative;
+            width: 92px;
+            height: 92px;
+            border-radius: 50%;
+            padding: 3px;
+            background: linear-gradient(145deg, rgba(255, 255, 255, 0.35) 0%, rgba(255, 35, 68, 0.35) 55%, rgba(255, 255, 255, 0.08) 100%);
+            box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5), 0 0 18px rgba(255, 35, 68, 0.14);
+        }
+
+        .artist-avatar-ring img {
+            width: 100%;
+            height: 100%;
+            border-radius: 50%;
+            object-fit: cover;
+            display: block;
+            background: #18080c;
+        }
+
+        .artist-card-h p {
+            font-size: 13px;
+            font-weight: 600;
+            line-height: 1.25;
+            text-align: center;
+            margin: 0;
+            width: 100%;
+            color: rgba(255, 255, 255, 0.94);
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
+        /* =========================================
+           LIQUID GLASS TRACK LIST & CARDS
+           ========================================= */
+        .list-container {
+            padding: 0 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+        }
+
+        .item-card {
+            position: relative;
+            display: flex;
+            align-items: center;
+            padding: 10px 12px;
+            border-radius: 20px;
+            background: var(--glass-bg);
+            border: 1px solid var(--glass-border-subtle);
+            box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.16), 0 6px 20px rgba(0, 0, 0, 0.3);
+            backdrop-filter: blur(22px) saturate(165%);
+            -webkit-backdrop-filter: blur(22px) saturate(165%);
+            cursor: pointer;
+            transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s, border-color 0.18s;
+            overflow: hidden;
+        }
+
+        .item-card:active {
+            transform: scale(0.972);
+            background: linear-gradient(145deg, rgba(255, 35, 68, 0.18) 0%, rgba(255, 255, 255, 0.08) 100%);
+            border-color: rgba(255, 70, 95, 0.38);
+        }
+
+        .item-card.is-playing {
+            background: linear-gradient(145deg, rgba(255, 35, 68, 0.2) 0%, rgba(255, 255, 255, 0.06) 100%);
+            border-color: rgba(255, 55, 85, 0.45);
+            box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.24), 0 8px 24px rgba(255, 35, 68, 0.18);
+        }
+
+        .track-num {
+            width: 24px;
+            text-align: center;
+            font-size: 14px;
+            font-weight: 700;
+            color: var(--text-muted);
+            flex-shrink: 0;
+            margin-right: 10px;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .track-num.top-rank {
+            color: var(--accent-bright);
+        }
+
+        .cover-wrap {
+            position: relative;
+            width: 54px;
+            height: 54px;
+            border-radius: 13px;
+            margin-right: 13px;
+            flex-shrink: 0;
+            overflow: hidden;
+            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: #1a090d;
+        }
+
+        .track-cover {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+
+        /* Equalizer overlay when preview is playing */
+        .playing-overlay {
+            position: absolute;
+            inset: 0;
+            background: rgba(12, 2, 5, 0.62);
+            backdrop-filter: blur(2px);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            gap: 3px;
+        }
+
+        .item-card.is-playing .playing-overlay {
+            display: flex;
+        }
+
+        .eq-bar {
+            width: 3px;
+            height: 14px;
+            border-radius: 3px;
+            background: var(--accent-bright);
+            box-shadow: 0 0 8px var(--accent);
+            animation: eqBounce 0.75s ease-in-out infinite alternate;
+        }
+        .eq-bar:nth-child(2) { animation-delay: 0.2s; height: 20px; }
+        .eq-bar:nth-child(3) { animation-delay: 0.4s; height: 11px; }
+
+        @keyframes eqBounce {
+            0% { transform: scaleY(0.32); }
+            100% { transform: scaleY(1); }
+        }
+
+        .item-info {
+            flex-grow: 1;
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+        }
+
+        .title-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+        }
+
+        .item-title {
+            font-size: 15.5px;
+            font-weight: 650;
+            letter-spacing: -0.015em;
+            margin: 0;
+            color: #fff;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .item-card.is-playing .item-title {
+            color: var(--accent-bright);
+        }
+
+        .explicit-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 15px;
+            height: 15px;
+            border-radius: 4px;
+            background: rgba(255, 255, 255, 0.2);
+            color: #090204;
+            font-size: 9.5px;
+            font-weight: 900;
+            flex-shrink: 0;
+            line-height: 1;
+        }
+
+        .item-subtitle {
+            font-size: 13.5px;
+            color: var(--text-secondary);
+            margin: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .duration-tag {
+            font-size: 12px;
+            color: var(--text-muted);
+            font-variant-numeric: tabular-nums;
+            flex-shrink: 0;
+        }
+
+        /* Action controls on right side of track card */
+        .item-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-left: 10px;
+            flex-shrink: 0;
+        }
+
+        .preview-btn {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.08);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+            color: #fff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            padding: 0;
+            transition: transform 0.16s, background 0.16s, border-color 0.16s;
+        }
+
+        .preview-btn:active {
+            transform: scale(0.86);
+        }
+
+        .item-card.is-playing .preview-btn {
+            background: var(--accent);
+            border-color: rgba(255, 160, 175, 0.5);
+            box-shadow: 0 0 14px var(--accent-glow);
+        }
+
+        .preview-btn svg {
+            width: 14px;
+            height: 14px;
+            fill: currentColor;
+        }
+
+        .send-chevron {
+            width: 16px;
+            height: 16px;
+            color: rgba(255, 255, 255, 0.28);
+            flex-shrink: 0;
+        }
+
+        /* =========================================
+           APPLE MUSIC IMMERSIVE HERO (ARTIST & ALBUM)
+           ========================================= */
+        .back-btn {
+            position: fixed;
+            top: calc(14px + var(--safe-top));
+            left: 16px;
+            z-index: 120;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 9px 16px 9px 12px;
+            border-radius: 999px;
+            background: rgba(18, 4, 8, 0.56);
+            backdrop-filter: blur(26px) saturate(190%);
+            -webkit-backdrop-filter: blur(26px) saturate(190%);
+            color: #fff;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.28), 0 8px 24px rgba(0, 0, 0, 0.45);
+            font-size: 15px;
+            font-weight: 650;
+            cursor: pointer;
+            transition: transform 0.16s, background 0.16s;
+        }
+
+        .back-btn:active {
+            transform: scale(0.92);
+            background: rgba(255, 35, 68, 0.35);
+        }
+
+        .back-btn svg {
+            width: 18px;
+            height: 18px;
+            stroke: var(--accent-bright);
+        }
+
+        .hero-section {
+            position: relative;
+            min-height: 345px;
+            padding: calc(74px + var(--safe-top)) 20px 26px 20px;
+            display: flex;
+            flex-direction: column;
+            justify-content: flex-end;
+            align-items: center;
+            overflow: hidden;
+        }
+
+        .hero-bg {
+            position: absolute;
+            inset: -25px;
+            background-size: cover;
+            background-position: center;
+            filter: blur(42px) saturate(165%) brightness(0.45);
+            transform: scale(1.15);
+            z-index: 1;
+        }
+
+        .hero-vignette {
+            position: absolute;
+            inset: 0;
+            z-index: 2;
+            background:
+                radial-gradient(circle at 50% 25%, rgba(255, 35, 68, 0.18) 0%, transparent 65%),
+                linear-gradient(180deg, rgba(5, 1, 2, 0.18) 0%, rgba(5, 1, 2, 0.52) 65%, #050102 100%);
+        }
+
+        .hero-content {
+            position: relative;
+            z-index: 3;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+            text-align: center;
+            width: 100%;
+        }
+
+        /* Artist Avatar with Liquid Glass Halo */
+        .profile-avatar-wrap {
+            position: relative;
+            width: 144px;
+            height: 144px;
+            border-radius: 50%;
+            padding: 4px;
+            background: linear-gradient(145deg, rgba(255, 255, 255, 0.45) 0%, rgba(255, 35, 68, 0.55) 55%, rgba(255, 255, 255, 0.1) 100%);
+            box-shadow: 0 20px 45px rgba(0, 0, 0, 0.65), 0 0 40px rgba(255, 35, 68, 0.28);
+        }
+
+        .profile-avatar {
+            width: 100%;
+            height: 100%;
+            border-radius: 50%;
+            object-fit: cover;
+            display: block;
+            background: #140508;
+        }
+
+        /* Album Cover with Dynamic Ambient Glow behind it */
+        .album-art-stage {
+            position: relative;
+            width: 192px;
+            height: 192px;
+            margin-bottom: 4px;
+        }
+
+        .album-art-glow {
+            position: absolute;
+            inset: 12px;
+            border-radius: 22px;
+            background-size: cover;
+            background-position: center;
+            filter: blur(28px) saturate(180%);
+            opacity: 0.72;
+            transform: translateY(14px) scale(1.06);
+            z-index: 1;
+        }
+
+        .album-cover-large {
+            position: relative;
+            z-index: 2;
+            width: 100%;
+            height: 100%;
+            border-radius: 20px;
+            object-fit: cover;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+            background: #140508;
+        }
+
+        .hero-badge {
+            padding: 4px 12px;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: rgba(255, 255, 255, 0.86);
+        }
+
+        .hero-title {
+            font-size: 29px;
+            font-weight: 850;
+            letter-spacing: -0.03em;
+            line-height: 1.12;
+            margin: 0;
+            max-width: 92%;
+            text-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
+        }
+
+        .hero-subtitle {
+            font-size: 17px;
+            color: var(--accent-bright);
+            font-weight: 700;
+            margin: -4px 0 0 0;
+            letter-spacing: -0.01em;
+        }
+
+        .hero-meta {
+            font-size: 13px;
+            color: var(--text-secondary);
+            font-weight: 500;
+            margin: -4px 0 0 0;
+        }
+
+        /* =========================================
+           ALBUMS HORIZONTAL CAROUSEL
+           ========================================= */
+        .albums-scroll {
+            display: flex;
+            overflow-x: auto;
+            gap: 14px;
+            padding: 4px 16px 20px 16px;
+            scroll-behavior: smooth;
+            scroll-snap-type: x proximity;
+            -webkit-overflow-scrolling: touch;
+        }
+
         .albums-scroll::-webkit-scrollbar { display: none; }
-        .album-card { display: flex; flex-direction: column; width: 140px; flex-shrink: 0; gap: 8px; cursor: pointer; }
-        .album-cover { width: 140px; height: 140px; border-radius: 12px; object-fit: cover; box-shadow: 0 4px 10px rgba(0,0,0,0.3); }
-        
-        .status-msg { text-align: center; color: #b5a8ab; padding: 60px 20px; font-size: 15px; font-weight: 500; }
-        .loader-icon { width: 30px; height: 30px; border: 3px solid rgba(255,255,255,0.15); border-top-color: #ff2a4b; border-radius: 50%; animation: spin 1s linear infinite; margin: 20px auto; }
+
+        .album-card {
+            display: flex;
+            flex-direction: column;
+            width: 148px;
+            flex-shrink: 0;
+            gap: 8px;
+            cursor: pointer;
+            scroll-snap-align: start;
+            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        .album-card:active {
+            transform: scale(0.94);
+        }
+
+        .album-cover-box {
+            width: 148px;
+            height: 148px;
+            border-radius: 16px;
+            overflow: hidden;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            box-shadow: 0 12px 26px rgba(0, 0, 0, 0.52);
+            background: #17060a;
+        }
+
+        .album-cover {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+
+        .album-title {
+            font-size: 13.5px;
+            font-weight: 650;
+            line-height: 1.25;
+            margin: 0;
+            color: #fff;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
+        .album-year {
+            font-size: 12px;
+            color: var(--text-secondary);
+            margin: -4px 0 0 0;
+            font-weight: 500;
+        }
+
+        /* =========================================
+           APPLE MUSIC FLOATING LIQUID GLASS MINI PLAYER
+           ========================================= */
+        .mini-player {
+            position: fixed;
+            left: 14px;
+            right: 14px;
+            bottom: calc(14px + var(--safe-bottom));
+            z-index: 200;
+            display: flex;
+            align-items: center;
+            gap: 11px;
+            padding: 9px 12px 11px 10px;
+            border-radius: 22px;
+            background: linear-gradient(145deg, rgba(46, 10, 18, 0.78) 0%, rgba(14, 3, 6, 0.86) 100%);
+            backdrop-filter: blur(34px) saturate(210%);
+            -webkit-backdrop-filter: blur(34px) saturate(210%);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.32), 0 16px 40px rgba(0, 0, 0, 0.68), 0 0 28px rgba(255, 35, 68, 0.2);
+            transform: translateY(130%);
+            opacity: 0;
+            pointer-events: none;
+            transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease;
+            overflow: hidden;
+        }
+
+        .mini-player.visible {
+            transform: translateY(0);
+            opacity: 1;
+            pointer-events: auto;
+        }
+
+        .mini-cover {
+            width: 44px;
+            height: 44px;
+            border-radius: 11px;
+            object-fit: cover;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            flex-shrink: 0;
+        }
+
+        .mini-info {
+            flex-grow: 1;
+            min-width: 0;
+        }
+
+        .mini-title {
+            font-size: 14px;
+            font-weight: 700;
+            color: #fff;
+            margin: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .mini-artist {
+            font-size: 12px;
+            color: var(--text-secondary);
+            margin: 2px 0 0 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .mini-controls {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-shrink: 0;
+        }
+
+        .mini-icon-btn {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.1);
+            color: #fff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            padding: 0;
+        }
+
+        .mini-icon-btn:active { transform: scale(0.88); }
+
+        .mini-send-btn {
+            height: 36px;
+            padding: 0 14px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 130, 150, 0.45);
+            background: linear-gradient(155deg, #ff2e4c 0%, #c60e2a 100%);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.4), 0 4px 14px rgba(255, 35, 68, 0.4);
+            color: #fff;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+
+        .mini-send-btn:active { transform: scale(0.92); }
+
+        .mini-progress-track {
+            position: absolute;
+            left: 14px;
+            right: 14px;
+            bottom: 0;
+            height: 2.5px;
+            background: rgba(255, 255, 255, 0.12);
+            border-radius: 999px;
+            overflow: hidden;
+        }
+
+        .mini-progress-fill {
+            width: 0%;
+            height: 100%;
+            background: linear-gradient(90deg, #ff2344, #ff7088);
+            box-shadow: 0 0 10px var(--accent);
+            transition: width 0.15s linear;
+        }
+
+        /* =========================================
+           SHIMMER SKELETON LOADERS & TOAST
+           ========================================= */
+        .skeleton-list {
+            padding: 12px 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .skeleton-card {
+            height: 74px;
+            border-radius: 20px;
+            background: linear-gradient(90deg, rgba(255,255,255,0.04) 25%, rgba(255,35,68,0.12) 50%, rgba(255,255,255,0.04) 75%);
+            background-size: 200% 100%;
+            border: 1px solid rgba(255,255,255,0.06);
+            animation: shimmer 1.3s infinite linear;
+        }
+
+        @keyframes shimmer {
+            0% { background-position: 200% 0; }
+            100% { background-position: -200% 0; }
+        }
+
+        .loader-icon {
+            width: 26px;
+            height: 26px;
+            border: 2.5px solid rgba(255, 255, 255, 0.12);
+            border-top-color: var(--accent);
+            border-radius: 50%;
+            animation: spin 0.85s linear infinite;
+            margin: 22px auto;
+        }
+
         @keyframes spin { to { transform: rotate(360deg); } }
-        
-        .load-more-trigger { height: 20px; margin-top: 10px; }
+
+        .load-more-trigger { height: 24px; margin-top: 8px; }
+
+        /* Sending feedback pill */
+        .toast-pill {
+            position: fixed;
+            top: calc(18px + var(--safe-top));
+            left: 50%;
+            transform: translate(-50%, -140%);
+            z-index: 300;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 18px;
+            border-radius: 999px;
+            background: rgba(25, 6, 11, 0.88);
+            border: 1px solid rgba(255, 65, 95, 0.45);
+            box-shadow: inset 0 1px 1px rgba(255,255,255,0.28), 0 14px 32px rgba(0,0,0,0.65);
+            backdrop-filter: blur(24px);
+            -webkit-backdrop-filter: blur(24px);
+            font-size: 13.5px;
+            font-weight: 650;
+            color: #fff;
+            white-space: nowrap;
+            transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+            pointer-events: none;
+        }
+
+        .toast-pill.show {
+            transform: translate(-50%, 0);
+        }
+
+        .toast-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--accent);
+            box-shadow: 0 0 10px var(--accent);
+        }
     </style>
 </head>
 <body>
 
+    <!-- Animated Red-Black Liquid Ambient Canvas -->
+    <div class="ambient-canvas">
+        <div class="orb orb-1"></div>
+        <div class="orb orb-2"></div>
+        <div class="orb orb-3"></div>
+    </div>
+    <div class="ambient-noise"></div>
+
+    <!-- Sending Toast -->
+    <div id="toastPill" class="toast-pill">
+        <span class="toast-dot"></span>
+        <span id="toastText">Sending to bot...</span>
+    </div>
+
+    <!-- ==================== MAIN SEARCH PAGE ==================== -->
     <div id="mainPage" class="page active">
         <div class="header">
+            <div class="header-top">
+                <h1 class="app-title">Search</h1>
+                <div class="brand-pill">
+                    <span class="brand-dot"></span>
+                    <span>Lossless Bot</span>
+                </div>
+            </div>
             <form id="searchForm" class="search-container" onsubmit="event.preventDefault(); triggerSearch();">
-                <div class="search-box"><input type="text" id="searchInput" placeholder="Artists, songs..." autocomplete="off"></div>
-                <button type="submit" class="search-btn">Search</button>
+                <div class="search-box">
+                    <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="11" cy="11" r="7.5"></circle>
+                        <line x1="20" y1="20" x2="16.4" y2="16.4"></line>
+                    </svg>
+                    <input type="text" id="searchInput" placeholder="Artists, songs, albums..." autocomplete="off" enterkeyhint="search">
+                    <button type="button" id="clearBtn" class="clear-btn" aria-label="Clear search">✕</button>
+                </div>
+                <button type="submit" class="search-btn">Find</button>
             </form>
         </div>
-        <div id="statusContainer" class="status-msg">Enter a name to find music</div>
-        
+
+        <div id="statusContainer">
+            <div class="empty-state">
+                <div class="hero-orb-card">
+                    <div class="music-emblem">
+                        <svg viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
+                        </svg>
+                    </div>
+                    <h2 class="empty-title">Find any track instantly</h2>
+                    <p class="empty-desc">Tap a song to send it straight to the bot, or hit the play button to preview before downloading.</p>
+                    <div class="quick-chips">
+                        <button type="button" class="chip" onclick="quickSearch('The Weeknd')">The Weeknd</button>
+                        <button type="button" class="chip" onclick="quickSearch('Playboi Carti')">Playboi Carti</button>
+                        <button type="button" class="chip" onclick="quickSearch('Travis Scott')">Travis Scott</button>
+                        <button type="button" class="chip" onclick="quickSearch('Kanye West')">Kanye West</button>
+                        <button type="button" class="chip" onclick="quickSearch('Lana Del Rey')">Lana Del Rey</button>
+                        <button type="button" class="chip" onclick="quickSearch('Deftones')">Deftones</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div id="searchResults" style="display: none;">
             <div id="artistsSection">
-                <div class="section-title">Top Artists</div>
+                <div class="section-header">
+                    <h2 class="section-title">Top Artists</h2>
+                </div>
                 <div class="artists-scroll-h" id="artistsList"></div>
             </div>
-            <div class="section-title">Songs</div>
+
+            <div class="section-header">
+                <h2 class="section-title">Songs</h2>
+                <span class="section-meta" id="tracksCountMeta"></span>
+            </div>
             <div class="list-container" id="tracksList"></div>
-            <!-- Тригер для нескінченного скролу -->
+
             <div id="loadMoreTrigger" class="load-more-trigger"></div>
-            <div id="loadingMoreIcon" class="loader-icon" style="display:none; width: 20px; height: 20px; border-width: 2px;"></div>
+            <div id="loadingMoreIcon" class="loader-icon" style="display: none;"></div>
         </div>
     </div>
 
+    <!-- ==================== ARTIST PROFILE PAGE ==================== -->
     <div id="artistPage" class="page">
-        <button class="back-btn" onclick="switchPage('mainPage')">← Back</button>
-        <div class="hero-section"><div class="hero-bg" id="artistBg"></div><div class="hero-content"><img src="" id="artistAvatar" class="profile-avatar"><h2 id="artistName" class="hero-title"></h2></div></div>
-        <div class="section-title">Popular Tracks</div><div class="list-container" id="artistTopTracks"></div>
-        <div class="section-title">Albums</div><div class="albums-scroll" id="artistAlbums"></div>
+        <button class="back-btn" onclick="goBack()">
+            <svg viewBox="0 0 24 24" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+            <span>Back</span>
+        </button>
+
+        <div class="hero-section">
+            <div class="hero-bg" id="artistBg"></div>
+            <div class="hero-vignette"></div>
+            <div class="hero-content">
+                <div class="profile-avatar-wrap">
+                    <img src="" id="artistAvatar" class="profile-avatar" alt="">
+                </div>
+                <span class="hero-badge">Artist</span>
+                <h2 id="artistName" class="hero-title"></h2>
+            </div>
+        </div>
+
+        <div class="section-header">
+            <h2 class="section-title">Top Songs</h2>
+        </div>
+        <div class="list-container" id="artistTopTracks"></div>
+
+        <div class="section-header" id="artistAlbumsHeader">
+            <h2 class="section-title">Albums</h2>
+        </div>
+        <div class="albums-scroll" id="artistAlbums"></div>
     </div>
 
+    <!-- ==================== ALBUM PAGE ==================== -->
     <div id="albumPage" class="page">
-        <button class="back-btn" onclick="switchPage('artistPage')">← Back</button>
-        <div class="hero-section"><div class="hero-bg" id="albumBg"></div><div class="hero-content"><img src="" id="albumCoverLarge" class="album-cover-large"><h2 id="albumTitleLarge" class="hero-title"></h2><p id="albumArtistSubtitle" class="hero-subtitle"></p></div></div>
-        <div class="section-title">Tracklist</div><div class="list-container" id="albumTracksList"></div>
+        <button class="back-btn" onclick="goBack()">
+            <svg viewBox="0 0 24 24" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+            <span>Back</span>
+        </button>
+
+        <div class="hero-section">
+            <div class="hero-bg" id="albumBg"></div>
+            <div class="hero-vignette"></div>
+            <div class="hero-content">
+                <div class="album-art-stage">
+                    <div class="album-art-glow" id="albumArtGlow"></div>
+                    <img src="" id="albumCoverLarge" class="album-cover-large" alt="">
+                </div>
+                <h2 id="albumTitleLarge" class="hero-title"></h2>
+                <p id="albumArtistSubtitle" class="hero-subtitle"></p>
+                <p id="albumMetaSubtitle" class="hero-meta"></p>
+            </div>
+        </div>
+
+        <div class="section-header">
+            <h2 class="section-title">Tracklist</h2>
+        </div>
+        <div class="list-container" id="albumTracksList"></div>
     </div>
+
+    <!-- ==================== FLOATING LIQUID GLASS MINI PLAYER ==================== -->
+    <div id="miniPlayer" class="mini-player">
+        <img id="miniCover" class="mini-cover" src="" alt="">
+        <div class="mini-info">
+            <p id="miniTitle" class="mini-title"></p>
+            <p id="miniArtist" class="mini-artist"></p>
+        </div>
+        <div class="mini-controls">
+            <button type="button" id="miniToggleBtn" class="mini-icon-btn" aria-label="Play or Pause">
+                <svg id="miniPlayIcon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <rect x="6" y="4" width="4" height="16" rx="1.5"></rect>
+                    <rect x="14" y="4" width="4" height="16" rx="1.5"></rect>
+                </svg>
+            </button>
+            <button type="button" id="miniSendBtn" class="mini-send-btn">Send</button>
+        </div>
+        <div class="mini-progress-track">
+            <div id="miniProgressFill" class="mini-progress-fill"></div>
+        </div>
+    </div>
+
+    <audio id="previewAudio" preload="none"></audio>
 
     <script>
-        const tg = window.Telegram.WebApp; 
-        tg.expand();
+        // --- Safe Telegram WebApp Init ---
+        const tg = window.Telegram?.WebApp;
+        if (tg) {
+            tg.expand();
+            try {
+                tg.setHeaderColor('#050102');
+                tg.setBackgroundColor('#050102');
+            } catch (_) {}
+        }
 
+        function haptic(style = 'light') {
+            try {
+                tg?.HapticFeedback?.impactOccurred(style);
+            } catch (_) {}
+        }
+
+        // --- App State ---
         let allTracks = [];
         let currentTrackIndex = 0;
         const TRACKS_PER_PAGE = 20;
+        let pageStack = ['mainPage'];
 
-        // --- Автоматичне приховування клавіатури ---
+        // Preview Audio State
+        const audio = document.getElementById('previewAudio');
+        let currentPreviewTrack = null;
+
+        const PLAY_SVG = '<svg viewBox="0 0 24 24"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l10.86-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14z"/></svg>';
+        const PAUSE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.5" height="15" rx="1.5"/><rect x="13.5" y="4.5" width="4.5" height="15" rx="1.5"/></svg>';
+        const CHEVRON_SVG = '<svg class="send-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
+
+        // --- Utilities ---
+        function escapeHtml(str = '') {
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function formatDuration(ms) {
+            if (!ms) return '';
+            const totalSeconds = Math.floor(ms / 1000);
+            const mins = Math.floor(totalSeconds / 60);
+            const secs = totalSeconds % 60;
+            return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+        }
+
+        function getYear(dateStr) {
+            if (!dateStr) return '';
+            const year = new Date(dateStr).getFullYear();
+            return isNaN(year) ? '' : String(year);
+        }
+
+        function getArtwork(url, size = 200) {
+            if (!url) return '';
+            return url.replace('100x100bb', `${size}x${size}bb`);
+        }
+
+        // --- Auto-hide Keyboard & Clear Input ---
+        const searchInput = document.getElementById('searchInput');
+        const clearBtn = document.getElementById('clearBtn');
+
         function hideKeyboard() {
-            const searchInput = document.getElementById('searchInput');
             if (document.activeElement === searchInput) {
                 searchInput.blur();
             }
@@ -129,68 +1386,152 @@
         window.addEventListener('touchmove', hideKeyboard, { passive: true });
         window.addEventListener('scroll', hideKeyboard, { passive: true });
 
-        function switchPage(id) {
-            document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-            document.getElementById(id).classList.add('active');
-            window.scrollTo(0, 0);
+        searchInput.addEventListener('input', () => {
+            clearBtn.classList.toggle('visible', searchInput.value.length > 0);
+        });
+
+        clearBtn.addEventListener('click', () => {
+            haptic('light');
+            searchInput.value = '';
+            clearBtn.classList.remove('visible');
+            searchInput.focus();
+        });
+
+        // --- Navigation & Telegram BackButton Sync ---
+        function updateTelegramBackButton() {
+            if (!tg?.BackButton) return;
+            if (pageStack.length > 1) {
+                tg.BackButton.show();
+            } else {
+                tg.BackButton.hide();
+            }
         }
 
+        if (tg?.BackButton) {
+            tg.BackButton.onClick(() => goBack());
+        }
+
+        function switchPage(id, pushToStack = true) {
+            if (pushToStack && pageStack[pageStack.length - 1] !== id) {
+                pageStack.push(id);
+            }
+            document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+            document.getElementById(id).classList.add('active');
+            window.scrollTo({ top: 0, behavior: 'instant' });
+            updateTelegramBackButton();
+        }
+
+        function goBack() {
+            haptic('light');
+            if (pageStack.length > 1) {
+                pageStack.pop();
+                const prev = pageStack[pageStack.length - 1];
+                switchPage(prev, false);
+            } else {
+                switchPage('mainPage', false);
+            }
+        }
+
+        // --- Quick Search Chips ---
+        function quickSearch(term) {
+            haptic('light');
+            searchInput.value = term;
+            clearBtn.classList.add('visible');
+            triggerSearch();
+        }
+
+        // --- Skeleton Loader Markup ---
+        function renderSkeletons(count = 6) {
+            return `<div class="skeleton-list">${'<div class="skeleton-card"></div>'.repeat(count)}</div>`;
+        }
+
+        // --- Main Search ---
         async function triggerSearch() {
             hideKeyboard();
-            
-            const query = document.getElementById('searchInput').value.trim();
+            const query = searchInput.value.trim();
             if (!query) return;
-            document.getElementById('statusContainer').style.display = 'block';
-            document.getElementById('statusContainer').innerHTML = '<div class="loader-icon"></div>';
+
+            haptic('light');
+            const statusContainer = document.getElementById('statusContainer');
+            statusContainer.style.display = 'block';
+            statusContainer.innerHTML = renderSkeletons(6);
             document.getElementById('searchResults').style.display = 'none';
-            
+
             try {
                 const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=100`);
                 const data = await res.json();
+
+                if (!data.results || data.results.length === 0) {
+                    statusContainer.innerHTML = `
+                        <div class="empty-state">
+                            <div class="hero-orb-card">
+                                <h2 class="empty-title">No results found</h2>
+                                <p class="empty-desc" style="margin-bottom:0;">Try checking the spelling or searching by artist name.</p>
+                            </div>
+                        </div>`;
+                    return;
+                }
+
                 renderSearchResults(data.results, query);
             } catch (err) {
-                document.getElementById('statusContainer').innerHTML = 'Error fetching data. Please try again.';
+                statusContainer.innerHTML = `
+                    <div class="empty-state">
+                        <div class="hero-orb-card">
+                            <h2 class="empty-title">Connection issue</h2>
+                            <p class="empty-desc" style="margin-bottom:0;">Could not reach Apple Music catalog. Please try again.</p>
+                        </div>
+                    </div>`;
             }
         }
 
         function renderSearchResults(tracks, searchQuery) {
             document.getElementById('statusContainer').style.display = 'none';
             document.getElementById('searchResults').style.display = 'block';
-            
+
             const artistsList = document.getElementById('artistsList');
             const tracksList = document.getElementById('tracksList');
-            artistsList.innerHTML = ''; 
+            artistsList.innerHTML = '';
             tracksList.innerHTML = '';
-            
+
             const queryLower = searchQuery.toLowerCase();
             const artistScores = new Map();
-            
-            tracks.forEach(t => { 
-                if(!artistScores.has(t.artistId)) {
+
+            tracks.forEach(t => {
+                if (!artistScores.has(t.artistId)) {
                     artistScores.set(t.artistId, {
-                        id: t.artistId, 
-                        name: t.artistName, 
-                        image: t.artworkUrl100 ? t.artworkUrl100.replace('100x100bb', '400x400bb') : 'https://ui-avatars.com/api/?name='+encodeURIComponent(t.artistName)+'&background=random',
+                        id: t.artistId,
+                        name: t.artistName,
+                        image: t.artworkUrl100
+                            ? getArtwork(t.artworkUrl100, 400)
+                            : `https://ui-avatars.com/api/?name=${encodeURIComponent(t.artistName)}&background=9e0b22&color=fff`,
                         score: 0
-                    }); 
+                    });
                 }
                 artistScores.get(t.artistId).score += 1;
             });
-            
+
             artistScores.forEach(a => {
                 if (a.name.toLowerCase().includes(queryLower)) {
                     a.score += 100;
                 }
             });
-            
-            const sortedArtists = Array.from(artistScores.values()).sort((a, b) => b.score - a.score).slice(0, 10);
-            
+
+            const sortedArtists = Array.from(artistScores.values())
+                .sort((a, b) => b.score - a.score)
+                .slice(0, 10);
+
             if (sortedArtists.length > 0) {
                 document.getElementById('artistsSection').style.display = 'block';
                 sortedArtists.forEach(a => {
-                    const el = document.createElement('div'); el.className = 'artist-card-h';
-                    el.innerHTML = `<img src="${a.image}"><p>${a.name}</p>`;
-                    el.onclick = () => openArtistProfile(a.id, a.name, a.image);
+                    const el = document.createElement('div');
+                    el.className = 'artist-card-h';
+                    el.innerHTML = `
+                        <div class="artist-avatar-ring">
+                            <img src="${escapeHtml(a.image)}" loading="lazy" alt="${escapeHtml(a.name)}">
+                        </div>
+                        <p>${escapeHtml(a.name)}</p>
+                    `;
+                    el.addEventListener('click', () => openArtistProfile(a.id, a.name, a.image));
                     artistsList.appendChild(el);
                 });
             } else {
@@ -199,96 +1540,303 @@
 
             allTracks = tracks;
             currentTrackIndex = 0;
+            document.getElementById('tracksCountMeta').innerText = `${tracks.length} tracks`;
             loadMoreTracks();
         }
 
+        // --- Reusable Liquid Glass Track Card Builder ---
+        function createTrackCard(t, options = {}) {
+            const { rank = null, showCover = true, showArtist = true } = options;
+            const el = document.createElement('div');
+            el.className = 'item-card';
+            if (t.trackId) el.dataset.trackId = String(t.trackId);
+
+            const coverUrl = getArtwork(t.artworkUrl100, 200);
+            const isExplicit = t.trackExplicitness === 'explicit';
+            const duration = formatDuration(t.trackTimeMillis);
+            const isCurrentlyPlaying = currentPreviewTrack && currentPreviewTrack.trackId === t.trackId && !audio.paused;
+
+            if (isCurrentlyPlaying) {
+                el.classList.add('is-playing');
+            }
+
+            const rankHtml = rank !== null
+                ? `<div class="track-num ${rank <= 3 ? 'top-rank' : ''}">${rank}</div>`
+                : '';
+
+            const coverHtml = showCover
+                ? `<div class="cover-wrap">
+                       <img src="${escapeHtml(coverUrl)}" class="track-cover" loading="lazy" alt="">
+                       <div class="playing-overlay">
+                           <span class="eq-bar"></span>
+                           <span class="eq-bar"></span>
+                           <span class="eq-bar"></span>
+                       </div>
+                   </div>`
+                : '';
+
+            const subtitleParts = [];
+            if (showArtist && t.artistName) subtitleParts.push(escapeHtml(t.artistName));
+            if (duration) subtitleParts.push(`<span class="duration-tag">${duration}</span>`);
+            const subtitleHtml = subtitleParts.length
+                ? `<p class="item-subtitle">${subtitleParts.join(' · ')}</p>`
+                : '';
+
+            const previewBtnHtml = t.previewUrl
+                ? `<button type="button" class="preview-btn" aria-label="Preview">${isCurrentlyPlaying ? PAUSE_SVG : PLAY_SVG}</button>`
+                : '';
+
+            el.innerHTML = `
+                ${rankHtml}
+                ${coverHtml}
+                <div class="item-info">
+                    <div class="title-row">
+                        <p class="item-title">${escapeHtml(t.trackName)}</p>
+                        ${isExplicit ? '<span class="explicit-badge">E</span>' : ''}
+                    </div>
+                    ${subtitleHtml}
+                </div>
+                <div class="item-actions">
+                    ${previewBtnHtml}
+                    ${CHEVRON_SVG}
+                </div>
+            `;
+
+            // Preview button click (does NOT send to bot)
+            const previewBtn = el.querySelector('.preview-btn');
+            if (previewBtn && t.previewUrl) {
+                previewBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    togglePreview(t);
+                });
+            }
+
+            // Card tap sends directly to Telegram bot
+            el.addEventListener('click', () => sendToBot(t.trackName, t.artistName));
+            return el;
+        }
+
         function loadMoreTracks() {
-            if (currentTrackIndex >= allTracks.length) return;
+            const loadingIcon = document.getElementById('loadingMoreIcon');
+            if (currentTrackIndex >= allTracks.length) {
+                loadingIcon.style.display = 'none';
+                return;
+            }
 
             const list = document.getElementById('tracksList');
             const chunk = allTracks.slice(currentTrackIndex, currentTrackIndex + TRACKS_PER_PAGE);
-            
+            const fragment = document.createDocumentFragment();
+
             chunk.forEach(t => {
-                const el = document.createElement('div'); el.className = 'item-card';
-                let img = t.artworkUrl100 ? t.artworkUrl100.replace('100x100bb', '200x200bb') : '';
-                el.innerHTML = `<img src="${img}" class="track-cover"><div class="item-info"><p class="item-title">${t.trackName}</p><p class="item-subtitle">${t.artistName}</p></div>`;
-                el.onclick = () => sendToBot(t.trackName, t.artistName);
-                list.appendChild(el);
+                fragment.appendChild(createTrackCard(t, { showCover: true, showArtist: true }));
             });
 
+            list.appendChild(fragment);
             currentTrackIndex += TRACKS_PER_PAGE;
+            loadingIcon.style.display = currentTrackIndex < allTracks.length ? 'block' : 'none';
         }
 
         const observer = new IntersectionObserver((entries) => {
             if (entries[0].isIntersecting) {
                 loadMoreTracks();
             }
-        }, { rootMargin: '100px' });
+        }, { rootMargin: '140px' });
         observer.observe(document.getElementById('loadMoreTrigger'));
 
+        // --- Artist Profile Page ---
         async function openArtistProfile(id, name, img) {
+            haptic('light');
             hideKeyboard();
             switchPage('artistPage');
+
             document.getElementById('artistName').innerText = name;
             document.getElementById('artistAvatar').src = img;
-            document.getElementById('artistBg').style.backgroundImage = `url(${img})`;
-            
-            document.getElementById('artistTopTracks').innerHTML = '<div class="loader-icon"></div>';
-            document.getElementById('artistAlbums').innerHTML = '';
+            document.getElementById('artistBg').style.backgroundImage = `url("${img}")`;
 
-            const [tRes, aRes] = await Promise.all([
-                fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=15`), 
-                fetch(`https://itunes.apple.com/lookup?id=${id}&entity=album&limit=15`)
-            ]);
-            const tData = await tRes.json(), aData = await aRes.json();
-            
-            const topTracks = document.getElementById('artistTopTracks'); topTracks.innerHTML = '';
-            tData.results.filter(i => i.wrapperType === 'track').forEach((t, i) => {
-                const el = document.createElement('div'); el.className = 'item-card';
-                let cover = t.artworkUrl100 ? t.artworkUrl100.replace('100x100bb','200x200bb') : '';
-                el.innerHTML = `<div style="width:20px; font-weight:bold; color:#8e8e93">${i+1}</div><img src="${cover}" class="track-cover" style="margin-left:10px;"><div class="item-info"><p class="item-title">${t.trackName}</p></div>`;
-                el.onclick = () => sendToBot(t.trackName, t.artistName);
-                topTracks.appendChild(el);
-            });
+            const topTracks = document.getElementById('artistTopTracks');
+            const albums = document.getElementById('artistAlbums');
+            topTracks.innerHTML = renderSkeletons(5);
+            albums.innerHTML = '';
 
-            const albums = document.getElementById('artistAlbums'); albums.innerHTML = '';
-            aData.results.filter(i => i.wrapperType === 'collection').forEach(a => {
-                const el = document.createElement('div'); el.className = 'album-card';
-                let cover = a.artworkUrl100 ? a.artworkUrl100.replace('100x100bb', '300x300bb') : '';
-                let hqCover = a.artworkUrl100 ? a.artworkUrl100.replace('100x100bb', '600x600bb') : '';
-                el.innerHTML = `<img src="${cover}" class="album-cover"><p class="album-title" style="font-size:13px; font-weight:600; margin:0;">${a.collectionName}</p>`;
-                el.onclick = () => openAlbumPage(a.collectionId, a.collectionName, hqCover, a.artistName);
-                albums.appendChild(el);
-            });
+            try {
+                const [tRes, aRes] = await Promise.all([
+                    fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=15`),
+                    fetch(`https://itunes.apple.com/lookup?id=${id}&entity=album&limit=15`)
+                ]);
+                const tData = await tRes.json();
+                const aData = await aRes.json();
+
+                topTracks.innerHTML = '';
+                const tracks = tData.results.filter(i => i.wrapperType === 'track');
+                tracks.forEach((t, idx) => {
+                    topTracks.appendChild(createTrackCard(t, {
+                        rank: idx + 1,
+                        showCover: true,
+                        showArtist: false
+                    }));
+                });
+
+                albums.innerHTML = '';
+                const albumItems = aData.results.filter(i => i.wrapperType === 'collection');
+                document.getElementById('artistAlbumsHeader').style.display = albumItems.length ? 'flex' : 'none';
+
+                albumItems.forEach(a => {
+                    const el = document.createElement('div');
+                    el.className = 'album-card';
+                    const cover = getArtwork(a.artworkUrl100, 300);
+                    const hqCover = getArtwork(a.artworkUrl100, 600);
+                    const year = getYear(a.releaseDate);
+
+                    el.innerHTML = `
+                        <div class="album-cover-box">
+                            <img src="${escapeHtml(cover)}" class="album-cover" loading="lazy" alt="">
+                        </div>
+                        <p class="album-title">${escapeHtml(a.collectionName)}</p>
+                        ${year ? `<p class="album-year">${year}</p>` : ''}
+                    `;
+                    el.addEventListener('click', () => openAlbumPage(a.collectionId, a.collectionName, hqCover, a.artistName, year));
+                    albums.appendChild(el);
+                });
+            } catch (err) {
+                topTracks.innerHTML = '<p style="text-align:center;color:var(--text-secondary);padding:20px;">Failed to load artist details.</p>';
+            }
         }
 
-        async function openAlbumPage(id, name, img, artist) {
+        // --- Album Page ---
+        async function openAlbumPage(id, name, img, artist, year = '') {
+            haptic('light');
             hideKeyboard();
             switchPage('albumPage');
+
             document.getElementById('albumTitleLarge').innerText = name;
             document.getElementById('albumArtistSubtitle').innerText = artist;
+            document.getElementById('albumMetaSubtitle').innerText = year ? `Album · ${year}` : 'Album';
             document.getElementById('albumCoverLarge').src = img;
-            document.getElementById('albumBg').style.backgroundImage = `url(${img})`;
-            
-            const tracksList = document.getElementById('albumTracksList'); 
-            tracksList.innerHTML = '<div class="loader-icon"></div>';
-            
-            const res = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song`);
-            const data = await res.json();
-            
-            tracksList.innerHTML = '';
-            data.results.filter(i => i.wrapperType === 'track').forEach((t, i) => {
-                const el = document.createElement('div'); el.className = 'item-card';
-                el.innerHTML = `<div style="width:30px; font-weight:bold; color:#8e8e93">${i+1}</div><div class="item-info" style="margin-left:12px;"><p class="item-title">${t.trackName}</p><p class="item-subtitle">${t.artistName}</p></div>`;
-                el.onclick = () => sendToBot(t.trackName, t.artistName);
-                tracksList.appendChild(el);
-            });
+            document.getElementById('albumArtGlow').style.backgroundImage = `url("${img}")`;
+            document.getElementById('albumBg').style.backgroundImage = `url("${img}")`;
+
+            const tracksList = document.getElementById('albumTracksList');
+            tracksList.innerHTML = renderSkeletons(6);
+
+            try {
+                const res = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=song`);
+                const data = await res.json();
+
+                tracksList.innerHTML = '';
+                const tracks = data.results.filter(i => i.wrapperType === 'track');
+                const metaParts = [];
+                if (year) metaParts.push(year);
+                if (tracks.length) metaParts.push(`${tracks.length} songs`);
+                document.getElementById('albumMetaSubtitle').innerText = metaParts.join(' · ');
+
+                tracks.forEach((t, idx) => {
+                    tracksList.appendChild(createTrackCard(t, {
+                        rank: idx + 1,
+                        showCover: false,
+                        showArtist: true
+                    }));
+                });
+            } catch (err) {
+                tracksList.innerHTML = '<p style="text-align:center;color:var(--text-secondary);padding:20px;">Failed to load tracklist.</p>';
+            }
         }
 
-        function sendToBot(trackName, artistName) { 
+        // --- Audio Preview & Floating Mini-Player Logic ---
+        const miniPlayer = document.getElementById('miniPlayer');
+        const miniCover = document.getElementById('miniCover');
+        const miniTitle = document.getElementById('miniTitle');
+        const miniArtist = document.getElementById('miniArtist');
+        const miniToggleBtn = document.getElementById('miniToggleBtn');
+        const miniSendBtn = document.getElementById('miniSendBtn');
+        const miniProgressFill = document.getElementById('miniProgressFill');
+
+        function syncPlayingUI() {
+            const activeId = currentPreviewTrack && !audio.paused ? String(currentPreviewTrack.trackId) : null;
+
+            document.querySelectorAll('.item-card').forEach(card => {
+                const isThis = activeId && card.dataset.trackId === activeId;
+                card.classList.toggle('is-playing', Boolean(isThis));
+                const btn = card.querySelector('.preview-btn');
+                if (btn) btn.innerHTML = isThis ? PAUSE_SVG : PLAY_SVG;
+            });
+
+            miniToggleBtn.innerHTML = (currentPreviewTrack && !audio.paused) ? PAUSE_SVG : PLAY_SVG;
+        }
+
+        function togglePreview(track) {
+            haptic('light');
+            if (!track.previewUrl) return;
+
+            if (currentPreviewTrack && currentPreviewTrack.trackId === track.trackId) {
+                if (audio.paused) {
+                    audio.play().catch(() => {});
+                } else {
+                    audio.pause();
+                }
+                syncPlayingUI();
+                return;
+            }
+
+            currentPreviewTrack = track;
+            audio.src = track.previewUrl;
+            audio.play().catch(() => {});
+
+            miniCover.src = getArtwork(track.artworkUrl100, 200);
+            miniTitle.innerText = track.trackName;
+            miniArtist.innerText = track.artistName;
+            miniProgressFill.style.width = '0%';
+            miniPlayer.classList.add('visible');
+            syncPlayingUI();
+        }
+
+        miniToggleBtn.addEventListener('click', () => {
+            if (!currentPreviewTrack) return;
+            haptic('light');
+            if (audio.paused) {
+                audio.play().catch(() => {});
+            } else {
+                audio.pause();
+            }
+            syncPlayingUI();
+        });
+
+        miniSendBtn.addEventListener('click', () => {
+            if (!currentPreviewTrack) return;
+            sendToBot(currentPreviewTrack.trackName, currentPreviewTrack.artistName);
+        });
+
+        audio.addEventListener('timeupdate', () => {
+            if (audio.duration) {
+                const pct = (audio.currentTime / audio.duration) * 100;
+                miniProgressFill.style.width = `${pct}%`;
+            }
+        });
+
+        audio.addEventListener('ended', () => {
+            miniProgressFill.style.width = '0%';
+            syncPlayingUI();
+        });
+
+        audio.addEventListener('pause', syncPlayingUI);
+        audio.addEventListener('play', syncPlayingUI);
+
+        // --- Send Selected Track to Telegram Bot ---
+        function sendToBot(trackName, artistName) {
+            haptic('medium');
             const searchQuery = `${artistName} - ${trackName}`;
-            tg.sendData(searchQuery); 
-            tg.close(); 
+
+            const toast = document.getElementById('toastPill');
+            document.getElementById('toastText').innerText = `Sending: ${trackName}`;
+            toast.classList.add('show');
+
+            setTimeout(() => {
+                if (tg) {
+                    tg.sendData(searchQuery);
+                    tg.close();
+                } else {
+                    setTimeout(() => toast.classList.remove('show'), 1600);
+                }
+            }, 140);
         }
     </script>
 </body>
