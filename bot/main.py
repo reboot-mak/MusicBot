@@ -1,6 +1,6 @@
 import asyncio
-from datetime import datetime
 import base64
+from datetime import datetime
 import gc
 import json
 import logging
@@ -16,21 +16,8 @@ from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart
-from aiogram.types import (
-    BufferedInputFile,
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
-    WebAppInfo,
-)
-from aiogram.utils.keyboard import InlineKeyboardBuilder
 from mutagen.id3 import APIC, ID3, TALB, TIT2, TPE1, TPE2, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
-import yt_dlp
 
 # Enable ANSI escape sequences in Windows terminal (PowerShell / CMD)
 if os.name == "nt":
@@ -40,7 +27,7 @@ if os.name == "nt":
 # 👇 1. YOUR BOT TOKEN:
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
-# 👇 2. YOUR NETLIFY / RENDER MINI APP URL:
+# 👇 2. YOUR RENDER / NETLIFY MINI APP URL:
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://tg-music-bot-yt.onrender.com")
 
 # 👇 3. NUMBER OF SONGS PER PAGE IN CHAT SEARCH:
@@ -49,14 +36,19 @@ MAX_SEARCH_RESULTS = 25
 
 PORT = int(os.getenv("PORT", 8080))
 
-# 👇 4. DOWNLOAD ENGINE SETTINGS (tuned for Render 512 MB RAM):
-AUDIO_FORMAT = os.getenv("AUDIO_FORMAT", "m4a").lower()  # "m4a" (zero re-encode when m4a!) or "mp3"
+# 👇 4. DOWNLOAD ENGINE SETTINGS (Ultra-Low-RAM for Render 512 MB):
+AUDIO_FORMAT = os.getenv("AUDIO_FORMAT", "m4a").lower()   # "m4a" (fastest, zero re-encode) or "mp3"
 AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192")
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1"))
 ENABLE_FILE_CACHE = os.getenv("ENABLE_FILE_CACHE", "1") == "1"
-YT_PROXY = os.getenv("YT_PROXY", "").strip()              # Optional proxy URL if needed
+YT_PROXY = os.getenv("YT_PROXY", "").strip()              # Optional proxy URL
 YT_COOKIES_B64 = os.getenv("YT_COOKIES_B64", "").strip()  # Optional base64 Netscape cookies.txt
 # =====================================================================
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 # =====================================================================
@@ -107,23 +99,36 @@ def tlog(tag: str, message: str):
     )
 
 
-def format_user(user: types.User | None) -> str:
-    """Formats user details for terminal output."""
+def format_user(user: dict | None) -> str:
+    """Formats Telegram user dict for terminal output."""
     if not user:
         return "Unknown User"
-    name = user.full_name or "NoName"
-    uname = f"@{user.username}" if user.username else "no_username"
-    return f"{Colors.BOLD}{name}{Colors.RESET} ({uname} | ID: {Colors.CYAN}{user.id}{Colors.RESET})"
+    first = user.get("first_name") or ""
+    last = user.get("last_name") or ""
+    name = f"{first} {last}".strip() or "NoName"
+    uname = f"@{user['username']}" if user.get("username") else "no_username"
+    return f"{Colors.BOLD}{name}{Colors.RESET} ({uname} | ID: {Colors.CYAN}{user.get('id')}{Colors.RESET})"
 
 
 # =====================================================================
-# 🔧 YOUTUBE ENGINE ENVIRONMENT (FFmpeg + JS Runtime + Optional Cookies)
+# 🔧 ENGINE ENVIRONMENT (External Binaries — Zero In-Process Bloat!)
 # =====================================================================
+DOWNLOAD_DIR = "downloads"
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+
+def find_bin(*names: str) -> str | None:
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
 def find_ffmpeg() -> str | None:
-    """Finds system ffmpeg or falls back to bundled imageio-ffmpeg binary."""
-    system_ffmpeg = shutil.which("ffmpeg")
-    if system_ffmpeg:
-        return system_ffmpeg
+    p = find_bin("ffmpeg")
+    if p:
+        return p
     try:
         import imageio_ffmpeg
 
@@ -132,23 +137,32 @@ def find_ffmpeg() -> str | None:
         return None
 
 
-def detect_js_runtimes() -> dict:
-    """Picks the lightest available JS runtime (QuickJS uses ~8 MB RAM vs Node's ~100 MB)."""
-    for name, bin_names in (
-        ("quickjs", ("qjs", "quickjs")),
-        ("deno", ("deno",)),
+def find_ytdlp() -> str | None:
+    p = find_bin("yt-dlp", "yt-dlp.exe")
+    if p:
+        return p
+    # Same venv as current python
+    candidate = os.path.join(os.path.dirname(sys.executable), "yt-dlp")
+    if os.path.exists(candidate):
+        return candidate
+    return None
+
+
+def detect_js_runtime() -> tuple[str, str] | None:
+    """Picks fastest available JS runtime for YouTube subprocess (Node JIT is ~18x faster than QuickJS)."""
+    for name, bins in (
         ("node", ("node",)),
+        ("deno", ("deno",)),
         ("bun", ("bun",)),
+        ("quickjs", ("qjs", "quickjs")),
     ):
-        for b in bin_names:
-            path = shutil.which(b)
-            if path:
-                return {name: {"path": path}}
-    return {}
+        p = find_bin(*bins)
+        if p:
+            return (name, p)
+    return None
 
 
 def get_ram_mb() -> float | None:
-    """Returns current process RSS memory in MB on Linux (useful on Render 512 MB)."""
     try:
         with open("/proc/self/status", "r", encoding="utf-8") as f:
             for line in f:
@@ -160,7 +174,6 @@ def get_ram_mb() -> float | None:
 
 
 def prepare_cookies_file() -> str | None:
-    """Writes optional YT_COOKIES_B64 env var to a local temp cookies.txt if provided."""
     if os.path.exists("cookies.txt"):
         return os.path.abspath("cookies.txt")
     if not YT_COOKIES_B64:
@@ -177,47 +190,34 @@ def prepare_cookies_file() -> str | None:
         return None
 
 
-DOWNLOAD_DIR = "downloads"
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-
+YTDLP_BIN = find_ytdlp()
 FFMPEG_PATH = find_ffmpeg()
-JS_RUNTIMES = detect_js_runtimes()
+JS_RUNTIME = detect_js_runtime()
 COOKIES_FILE = prepare_cookies_file()
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+YTDLP_CACHE_DIR = os.path.join(DOWNLOAD_DIR, ".ytdlp_cache")
 
 
-def base_ydl_opts() -> dict:
-    """Base yt-dlp options tuned for low RAM on Render (512 MB) + QuickJS + FFmpeg."""
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "noprogress": True,
-        "socket_timeout": 20,
-        "retries": 3,
-        "fragment_retries": 3,
-        "http_chunk_size": 2 * 1024 * 1024,
-    }
-    if FFMPEG_PATH:
-        opts["ffmpeg_location"] = FFMPEG_PATH
-    if JS_RUNTIMES:
-        opts["js_runtimes"] = JS_RUNTIMES
-    if YT_PROXY:
-        opts["proxy"] = YT_PROXY
-    if COOKIES_FILE and os.path.exists(COOKIES_FILE):
-        opts["cookiefile"] = COOKIES_FILE
-    return opts
+def get_ytdlp_version() -> str:
+    if not YTDLP_BIN:
+        return "not found"
+    try:
+        p = subprocess.run([YTDLP_BIN, "--version"], capture_output=True, text=True, timeout=10)
+        return p.stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
 
 
-def print_startup_banner(bot_info: types.User):
+def print_startup_banner(bot_info: dict):
     """Renders an informative startup dashboard in the terminal."""
     abs_dl_dir = os.path.abspath(DOWNLOAD_DIR)
-    js_str = ", ".join(JS_RUNTIMES.keys()) if JS_RUNTIMES else "none (install qjs/node/deno)"
+    js_str = JS_RUNTIME[0] if JS_RUNTIME else "none"
     ff_str = "OK" if FFMPEG_PATH else "not found"
     ck_str = f"OK ({os.path.getsize(COOKIES_FILE) // 1024} KB)" if COOKIES_FILE and os.path.exists(COOKIES_FILE) else "none"
     px_str = "OK" if YT_PROXY else "none"
     ram = get_ram_mb()
     ram_str = f"{ram:.1f} MB" if ram is not None else "n/a"
+    full_name = f"{bot_info.get('first_name', '')} {bot_info.get('last_name', '')}".strip()
     line = "─" * 68
     print(f"\n{Colors.CYAN}╭{line}╮{Colors.RESET}")
     print(
@@ -227,7 +227,7 @@ def print_startup_banner(bot_info: types.User):
     )
     print(f"{Colors.CYAN}├{line}┤{Colors.RESET}")
     print(
-        f"{Colors.CYAN}│{Colors.RESET}  🤖 {Colors.BOLD}Bot         :{Colors.RESET} {Colors.GREEN}{bot_info.full_name}{Colors.RESET} (@{bot_info.username}) [ID: {bot_info.id}]"
+        f"{Colors.CYAN}│{Colors.RESET}  🤖 {Colors.BOLD}Bot         :{Colors.RESET} {Colors.GREEN}{full_name}{Colors.RESET} (@{bot_info.get('username')}) [ID: {bot_info.get('id')}]"
     )
     print(
         f"{Colors.CYAN}│{Colors.RESET}  🌐 {Colors.BOLD}API / Server:{Colors.RESET} {Colors.YELLOW}http://localhost:{PORT}{Colors.RESET}"
@@ -239,10 +239,10 @@ def print_startup_banner(bot_info: types.User):
         f"{Colors.CYAN}│{Colors.RESET}  📄 {Colors.BOLD}Pagination  :{Colors.RESET} {ITEMS_PER_PAGE} tracks per page (max {MAX_SEARCH_RESULTS} results)"
     )
     print(
-        f"{Colors.CYAN}│{Colors.RESET}  ⚙️ {Colors.BOLD}Engine      :{Colors.RESET} yt-dlp {yt_dlp.version.__version__} │ FFmpeg: {Colors.GREEN}{ff_str}{Colors.RESET} │ JS: {Colors.CYAN}{js_str}{Colors.RESET}"
+        f"{Colors.CYAN}│{Colors.RESET}  ⚙️ {Colors.BOLD}Engine      :{Colors.RESET} yt-dlp {get_ytdlp_version()} (subprocess) │ FFmpeg: {Colors.GREEN}{ff_str}{Colors.RESET} │ JS: {Colors.CYAN}{js_str}{Colors.RESET}"
     )
     print(
-        f"{Colors.CYAN}│{Colors.RESET}  🔑 {Colors.BOLD}Auth / RAM  :{Colors.RESET} Cookies: {Colors.GREEN if ck_str.startswith('OK') else Colors.GRAY}{ck_str}{Colors.RESET} │ Proxy: {px_str} │ RAM: {Colors.YELLOW}{ram_str}{Colors.RESET}"
+        f"{Colors.CYAN}│{Colors.RESET}  🔑 {Colors.BOLD}Auth / RAM  :{Colors.RESET} Cookies: {Colors.GREEN if ck_str.startswith('OK') else Colors.GRAY}{ck_str}{Colors.RESET} │ Proxy: {px_str} │ RAM: {Colors.GREEN}{ram_str}{Colors.RESET}"
     )
     print(
         f"{Colors.CYAN}│{Colors.RESET}  📂 {Colors.BOLD}Downloads   :{Colors.RESET} {Colors.GRAY}{abs_dl_dir}{Colors.RESET}"
@@ -250,20 +250,145 @@ def print_startup_banner(bot_info: types.User):
     print(f"{Colors.CYAN}╰{line}╯{Colors.RESET}\n", flush=True)
 
 
-# Suppress verbose third-party logs so only clean debug output is shown
 logging.basicConfig(level=logging.WARNING, stream=sys.stdout)
-logging.getLogger("aiogram").setLevel(logging.WARNING)
 logging.getLogger("aiohttp").setLevel(logging.WARNING)
 
-# =====================================================================
-
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-
-SEARCH_CACHE = {}
 
 # =====================================================================
-# ⚡ TELEGRAM FILE_ID CACHE (Zero MP3 storage on disk, instant re-sends)
+# 🤖 ULTRA-LIGHTWEIGHT TELEGRAM BOT CLIENT (PURE AIOHTTP — SAVES 156 MB!)
+# =====================================================================
+class TgBot:
+    """Minimal async Telegram Bot API client over a shared aiohttp session (~30 MB RAM vs aiogram's 156 MB)."""
+
+    def __init__(self, token: str):
+        self.token = token
+        self.base_url = f"https://api.telegram.org/bot{token}"
+        self.session: aiohttp.ClientSession | None = None
+
+    async def start(self):
+        if self.session is None or self.session.closed:
+            connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
+            self.session = aiohttp.ClientSession(
+                connector=connector,
+                headers={"User-Agent": USER_AGENT},
+            )
+
+    async def close(self):
+        if self.session and not self.session.closed:
+            await self.session.close()
+
+    async def call(self, method: str, payload: dict | None = None, timeout_sec: int = 30):
+        assert self.session is not None
+        url = f"{self.base_url}/{method}"
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        async with self.session.post(url, json=payload or {}, timeout=timeout) as resp:
+            data = await resp.json(content_type=None)
+            if not data.get("ok"):
+                raise RuntimeError(f"Telegram API {method} failed: {data.get('description') or resp.status}")
+            return data["result"]
+
+    async def get_me(self) -> dict:
+        return await self.call("getMe")
+
+    async def delete_webhook(self, drop_pending_updates: bool = True):
+        return await self.call("deleteWebhook", {"drop_pending_updates": drop_pending_updates})
+
+    async def get_updates(self, offset: int | None = None, timeout: int = 25) -> list[dict]:
+        payload: dict = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
+        if offset is not None:
+            payload["offset"] = offset
+        return await self.call("getUpdates", payload, timeout_sec=timeout + 15)
+
+    async def send_message(self, chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
+        payload: dict = {"chat_id": chat_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self.call("sendMessage", payload)
+
+    async def edit_message_text(self, chat_id: int, message_id: int, text: str, reply_markup: dict | None = None):
+        payload: dict = {"chat_id": chat_id, "message_id": message_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            return await self.call("editMessageText", payload)
+        except Exception as e:
+            if "message is not modified" not in str(e).lower():
+                raise
+
+    async def edit_message_reply_markup(self, chat_id: int, message_id: int, reply_markup: dict):
+        try:
+            return await self.call(
+                "editMessageReplyMarkup",
+                {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
+            )
+        except Exception as e:
+            if "message is not modified" not in str(e).lower():
+                raise
+
+    async def delete_message(self, chat_id: int, message_id: int):
+        try:
+            await self.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+        except Exception:
+            pass
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None, show_alert: bool = False):
+        payload: dict = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text
+        if show_alert:
+            payload["show_alert"] = True
+        try:
+            await self.call("answerCallbackQuery", payload)
+        except Exception:
+            pass
+
+    async def send_audio_cached(self, chat_id: int, file_id: str) -> dict:
+        return await self.call("sendAudio", {"chat_id": chat_id, "audio": file_id}, timeout_sec=30)
+
+    async def send_audio_file(
+        self,
+        chat_id: int,
+        filepath: str,
+        filename: str,
+        performer: str,
+        title: str,
+        duration: int | None = None,
+        thumbnail_bytes: bytes | None = None,
+    ) -> dict:
+        """Streams audio file directly from disk to Telegram (does not load file into RAM)."""
+        assert self.session is not None
+        url = f"{self.base_url}/sendAudio"
+        form = aiohttp.FormData()
+        form.add_field("chat_id", str(chat_id))
+        form.add_field("performer", performer)
+        form.add_field("title", title)
+        if duration:
+            form.add_field("duration", str(int(duration)))
+        if thumbnail_bytes:
+            form.add_field("thumbnail", thumbnail_bytes, filename="cover.jpg", content_type="image/jpeg")
+
+        ext = os.path.splitext(filename)[1].lower()
+        ctype = "audio/mpeg" if ext == ".mp3" else "audio/mp4"
+        f_handle = open(filepath, "rb")
+        try:
+            form.add_field("audio", f_handle, filename=filename, content_type=ctype)
+            timeout = aiohttp.ClientTimeout(total=180)
+            async with self.session.post(url, data=form, timeout=timeout) as resp:
+                data = await resp.json(content_type=None)
+                if not data.get("ok"):
+                    raise RuntimeError(f"Telegram sendAudio failed: {data.get('description') or resp.status}")
+                return data["result"]
+        finally:
+            f_handle.close()
+
+
+bot = TgBot(token=BOT_TOKEN)
+SEARCH_CACHE: dict[str, dict] = {}
+AUDIUS_HOST_CACHE: dict = {"host": "https://discoveryprovider.audius.co", "ts": 0.0}
+
+
+# =====================================================================
+# ⚡ TELEGRAM FILE_ID CACHE (SQLite — Zero MP3 stored on disk)
 # =====================================================================
 CACHE_DB_PATH = os.path.join(DOWNLOAD_DIR, ".file_cache.sqlite3")
 
@@ -275,7 +400,7 @@ def init_file_cache():
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS file_cache (
-                video_id TEXT PRIMARY KEY,
+                cache_key TEXT PRIMARY KEY,
                 file_id TEXT NOT NULL,
                 artist TEXT,
                 title TEXT,
@@ -286,38 +411,55 @@ def init_file_cache():
         )
 
 
-def get_cached_file_id(video_id: str | None) -> dict | None:
-    if not ENABLE_FILE_CACHE or not video_id:
+def make_track_cache_key(artist: str, title: str) -> str | None:
+    norm = re.sub(r"[^a-z0-9а-яёіїєґ]+", " ", f"{artist} {title}".lower()).strip()
+    return f"track:{norm}" if len(norm) >= 4 else None
+
+
+def get_cached_file_id(*keys: str | None) -> dict | None:
+    if not ENABLE_FILE_CACHE:
+        return None
+    valid = [k for k in keys if k]
+    if not valid:
         return None
     try:
         with sqlite3.connect(CACHE_DB_PATH) as conn:
-            row = conn.execute(
-                "SELECT file_id, artist, title, duration FROM file_cache WHERE video_id = ?",
-                (video_id,),
-            ).fetchone()
-            if row:
-                return {"file_id": row[0], "artist": row[1], "title": row[2], "duration": row[3]}
+            for k in valid:
+                row = conn.execute(
+                    "SELECT file_id, artist, title, duration FROM file_cache WHERE cache_key = ?",
+                    (k,),
+                ).fetchone()
+                if row:
+                    return {"file_id": row[0], "artist": row[1], "title": row[2], "duration": row[3]}
     except Exception:
         pass
     return None
 
 
-def save_cached_file_id(video_id: str | None, file_id: str | None, artist: str, title: str, duration: int | None):
-    if not ENABLE_FILE_CACHE or not video_id or not file_id:
+def save_cached_file_id(keys: list[str | None], file_id: str | None, artist: str, title: str, duration: int | None):
+    if not ENABLE_FILE_CACHE or not file_id:
+        return
+    valid = [k for k in keys if k]
+    if not valid:
         return
     try:
+        now = time.time()
         with sqlite3.connect(CACHE_DB_PATH) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO file_cache (video_id, file_id, artist, title, duration, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (video_id, file_id, artist, title, duration, time.time()),
-            )
+            for k in valid:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO file_cache (cache_key, file_id, artist, title, duration, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (k, file_id, artist, title, duration, now),
+                )
     except Exception:
         pass
 
 
+# =====================================================================
+# 🧹 HELPERS & TEXT NORMALIZATION
+# =====================================================================
 def cleanup_cache():
     now = time.time()
     expired = [k for k, v in SEARCH_CACHE.items() if now - v["created"] > 3600]
@@ -338,6 +480,17 @@ def format_duration(seconds) -> str:
     seconds = int(seconds)
     mins, secs = divmod(seconds, 60)
     return f"{mins:02d}:{secs:02d}"
+
+
+def parse_duration_text(text: str) -> int | None:
+    if not text:
+        return None
+    parts = [p for p in text.strip().split(":") if p.isdigit()]
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + int(parts[1])
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    return None
 
 
 def extract_youtube_id(url: str) -> str | None:
@@ -381,31 +534,72 @@ def extract_artist_and_title(info: dict, fallback_query: str = "") -> tuple[str,
     return raw_artist, clean_title
 
 
+def tokenize(text: str) -> set[str]:
+    stop = {"the", "feat", "ft", "official", "audio", "video", "lyrics", "music", "topic", "prod", "by", "and"}
+    words = re.findall(r"[a-z0-9а-яёіїєґ]{2,}", (text or "").lower())
+    return {w for w in words if w not in stop}
+
+
+# =====================================================================
+# 🎨 ITUNES OFFICIAL METADATA & COVER ART + MUTAGEN TAGGING
+# =====================================================================
+ITUNES_BAD_WORDS = ("cover", "tribute", "karaoke", "instrumental", "made famous", "lullaby", "remix", "piano version")
+
+
 async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
-    """Fetches official metadata (Artist, Title, Album, Duration, and Cover Art) from the iTunes API."""
+    """Fetches verified official studio metadata (Artist, Title, Album, Duration, 600x600 Cover) from iTunes."""
     search_term = f"{artist} {title}".strip() if artist != "Unknown Artist" else (fallback_query or title)
-    url = f"https://itunes.apple.com/search?term={quote(search_term)}&entity=song&limit=1"
+    url = f"https://itunes.apple.com/search?term={quote(search_term)}&entity=song&limit=6"
+    q_low = f"{artist} {title} {fallback_query}".lower()
+    want_artist_tokens = tokenize(artist) if artist and artist != "Unknown Artist" else set()
+    want_title_tokens = tokenize(title) if title and title != "Unknown Track" else tokenize(fallback_query)
 
     try:
+        assert bot.session is not None
         timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    results = data.get("results") or []
-                    if results:
-                        item = results[0]
-                        artwork = item.get("artworkUrl100", "")
-                        cover_url = artwork.replace("100x100bb", "600x600bb") if artwork else ""
-                        dur_ms = item.get("trackTimeMillis")
-                        return {
-                            "found": True,
-                            "artist": item.get("artistName") or artist,
-                            "title": item.get("trackName") or title,
-                            "album": item.get("collectionName") or "",
-                            "duration": round(dur_ms / 1000) if dur_ms else None,
-                            "cover_url": cover_url,
-                        }
+        async with bot.session.get(url, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = await resp.json(content_type=None)
+                results = data.get("results") or []
+                best_item = None
+                best_score = -999
+                for item in results:
+                    it_artist = (item.get("artistName") or "").strip()
+                    it_title = (item.get("trackName") or "").strip()
+                    it_album = (item.get("collectionName") or "").strip()
+                    combined = f"{it_artist} {it_title} {it_album}".lower()
+
+                    # Skip iTunes cover/tribute/karaoke tracks unless user explicitly asked for them
+                    if any(w in combined and w not in q_low for w in ITUNES_BAD_WORDS):
+                        continue
+
+                    a_tok = tokenize(it_artist)
+                    t_tok = tokenize(it_title)
+                    # If we know the artist, require at least one artist token match so random covers don't hijack tags
+                    if want_artist_tokens and not (want_artist_tokens & a_tok):
+                        continue
+                    t_ratio = (len(want_title_tokens & t_tok) / len(want_title_tokens)) if want_title_tokens else 0.5
+                    if t_ratio < 0.5:
+                        continue
+
+                    a_ratio = (len(want_artist_tokens & a_tok) / len(want_artist_tokens)) if want_artist_tokens else 0.5
+                    sc = int(a_ratio * 50 + t_ratio * 50)
+                    if sc > best_score:
+                        best_score = sc
+                        best_item = item
+
+                if best_item:
+                    artwork = best_item.get("artworkUrl100", "")
+                    cover_url = artwork.replace("100x100bb", "600x600bb") if artwork else ""
+                    dur_ms = best_item.get("trackTimeMillis")
+                    return {
+                        "found": True,
+                        "artist": best_item.get("artistName") or artist,
+                        "title": best_item.get("trackName") or title,
+                        "album": best_item.get("collectionName") or "",
+                        "duration": round(dur_ms / 1000) if dur_ms else None,
+                        "cover_url": cover_url,
+                    }
     except Exception as e:
         tlog("WARN", f"iTunes API lookup failed: {e}")
 
@@ -413,22 +607,20 @@ async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "
 
 
 async def download_image_bytes(url: str) -> bytes | None:
-    """Downloads cover image into memory as bytes."""
     if not url:
         return None
     try:
+        assert bot.session is not None
         timeout = aiohttp.ClientTimeout(total=6)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    return await resp.read()
+        async with bot.session.get(url, timeout=timeout) as resp:
+            if resp.status == 200:
+                return await resp.read()
     except Exception as e:
         tlog("WARN", f"Failed to download cover image ({url[:40]}...): {e}")
     return None
 
 
 def detect_cover_format(cover_bytes: bytes | None) -> tuple[str, int] | None:
-    """Detects whether cover bytes are JPEG or PNG for safe ID3/MP4 embedding."""
     if not cover_bytes or len(cover_bytes) < 8:
         return None
     if cover_bytes[:2] == b"\xff\xd8":
@@ -491,7 +683,7 @@ def write_audio_tags(filepath: str, artist: str, title: str, album: str = "", co
 
 
 # =====================================================================
-# 🎯 YOUTUBE-ONLY ORIGINAL TRACK RANKING (NO SOUNDCLOUD REMIXES)
+# 🎯 STRICT ORIGINAL TRACK MATCHING & ANTI-REMIX SCORER
 # =====================================================================
 UNWANTED_VERSION_KEYWORDS = (
     "slowed",
@@ -502,6 +694,7 @@ UNWANTED_VERSION_KEYWORDS = (
     "8d audio",
     "8d ",
     "remix",
+    "flip",
     "bootleg",
     "mashup",
     "cover",
@@ -518,6 +711,8 @@ UNWANTED_VERSION_KEYWORDS = (
     "tiktok version",
     "concert",
     "live at",
+    "live in ",
+    "(live",
     "live performance",
     "акустика",
     "кавер",
@@ -529,19 +724,39 @@ UNWANTED_VERSION_KEYWORDS = (
 )
 
 
-def score_youtube_candidate(entry: dict, query: str, target_duration: int | None = None) -> int:
+def has_unwanted_keywords(text: str, query: str) -> bool:
+    q_low = (query or "").lower()
+    t_low = (text or "").lower()
+    for bad in UNWANTED_VERSION_KEYWORDS:
+        kw = bad.strip()
+        user_wants = kw in q_low or (kw == "reverb" and "slowed" in q_low)
+        if bad in t_low and not user_wants:
+            return True
+    return False
+
+
+def score_candidate(
+    title: str,
+    channel: str,
+    duration: int | float | None,
+    query: str,
+    ref_artist: str = "",
+    ref_title: str = "",
+    ref_duration: int | None = None,
+) -> tuple[int, bool]:
     """
-    Scores a YouTube search entry so official studio originals rank first
-    and remixes / slowed / nightcore / covers are pushed down (unless requested).
+    Scores a track candidate and determines if it qualifies as a STRICT ORIGINAL MATCH.
+    Returns: (score, is_strict_original)
     """
     q_low = (query or "").lower()
-    title_low = (entry.get("title") or "").lower()
-    channel_low = (entry.get("channel") or entry.get("uploader") or "").lower()
+    title_low = (title or "").lower()
+    channel_low = (channel or "").lower()
     combined = f"{title_low} {channel_low}"
 
     score = 0
+    unwanted_hit = False
 
-    # Strongly prefer official YouTube Music auto-generated studio tracks & official audio
+    # Official studio bonuses
     if channel_low.endswith("- topic"):
         score += 60
     if "official audio" in title_low:
@@ -553,181 +768,324 @@ def score_youtube_candidate(entry: dict, query: str, target_duration: int | None
     if "vevo" in channel_low:
         score += 30
 
-    # Penalize remixes, slowed, nightcore, covers, live versions unless user asked for them;
-    # if the user DID ask for a version keyword, boost matching tracks!
+    # Remix / slowed / cover penalty (or boost if explicitly requested by user)
     for bad in UNWANTED_VERSION_KEYWORDS:
         kw = bad.strip()
-        user_wants_it = kw in q_low or (kw == "reverb" and "slowed" in q_low)
+        user_wants = kw in q_low or (kw == "reverb" and "slowed" in q_low)
         if bad in combined:
-            if user_wants_it:
+            if user_wants:
                 score += 65
             else:
-                score -= 75
+                score -= 85
+                unwanted_hit = True
 
-    # Duration sanity checks & optional iTunes duration match
-    dur = entry.get("duration")
-    if dur:
-        dur = int(dur)
-        if dur < 60:
-            score -= 30
-        elif dur > 720:  # > 12 min (likely album mix / compilation)
-            score -= 60
+    # Duration sanity + iTunes duration verification
+    dur_ok = True
+    dur_matched_ref = False
+    if duration:
+        dur = int(duration)
+        if dur <= 40:
+            score -= 100
+            dur_ok = False
+        elif dur > 720:
+            score -= 70
+            dur_ok = False
         elif 90 <= dur <= 420:
             score += 10
 
-        if target_duration:
-            diff = abs(dur - int(target_duration))
-            if diff <= 10:
-                score += 40
-            elif diff <= 25:
-                score += 20
-            elif diff >= 60:
-                score -= 35
+        if ref_duration:
+            diff = abs(dur - int(ref_duration))
+            if diff <= 12:
+                score += 55
+                dur_matched_ref = True
+            elif diff <= 22:
+                score += 25
+                dur_matched_ref = True
+            elif diff >= 45:
+                score -= 55
+                dur_ok = False
+    else:
+        dur_ok = False
 
-    # Slight boost when query tokens actually match title/channel
-    tokens = [w for w in re.split(r"\W+", q_low) if len(w) >= 2]
-    if tokens:
-        matched = sum(1 for w in tokens if w in combined)
-        score += int((matched / len(tokens)) * 25)
+    # Token overlap with reference title & artist (or query)
+    cand_tokens = tokenize(combined)
+    title_tokens = tokenize(ref_title) if ref_title and ref_title != "Unknown Track" else tokenize(query)
+    artist_tokens = tokenize(ref_artist) if ref_artist and ref_artist != "Unknown Artist" else set()
 
-    return score
+    title_ratio = (len(title_tokens & cand_tokens) / len(title_tokens)) if title_tokens else 0.0
+    artist_ratio = (len(artist_tokens & cand_tokens) / len(artist_tokens)) if artist_tokens else 1.0
+
+    score += int(title_ratio * 45)
+    score += int(artist_ratio * 35)
+
+    # Strict original criteria (used to decide if Audius/SoundCloud can safely skip YouTube!)
+    is_strict = (
+        not unwanted_hit
+        and dur_ok
+        and title_ratio >= 0.70
+        and artist_ratio >= 0.50
+        and (dur_matched_ref if ref_duration else True)
+    )
+    return score, is_strict
 
 
-def _youtube_search_raw(yt_query: str, original_query: str, target_duration: int | None = None) -> list[dict]:
-    """Runs a flat YouTube search via yt-dlp and normalizes entries."""
-    ydl_opts = base_ydl_opts()
-    ydl_opts["extract_flat"] = "in_playlist"
-
+# =====================================================================
+# 🔎 LIGHTWEIGHT PURE-HTTP SEARCH (YOUTUBE + AUDIUS + SOUNDCLOUD CLI)
+# =====================================================================
+async def search_youtube_http(query: str, limit: int = MAX_SEARCH_RESULTS) -> list[dict]:
+    """Fast pure-HTTP YouTube search via InnerTube API (~0.6s, <2 MB RAM, no yt-dlp needed)."""
+    assert bot.session is not None
+    payload = {
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20251201.00.00",
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "query": query,
+    }
     results = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(yt_query, download=False)
-        entries = info.get("entries") or []
+    seen = set()
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        async with bot.session.post(
+            "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+            json=payload,
+            timeout=timeout,
+        ) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json(content_type=None)
 
-    for entry in entries:
-        if not entry:
-            continue
-        vid_id = entry.get("id")
-        url = entry.get("webpage_url") or entry.get("url")
-        if vid_id and (not url or not str(url).startswith("http")):
-            url = f"https://www.youtube.com/watch?v={vid_id}"
-        if not url:
-            continue
+        def walk(obj):
+            if isinstance(obj, dict):
+                if "videoRenderer" in obj:
+                    v = obj["videoRenderer"]
+                    vid = v.get("videoId")
+                    if vid and vid not in seen:
+                        dur_text = (v.get("lengthText") or {}).get("simpleText", "")
+                        dur = parse_duration_text(dur_text)
+                        if dur and dur > 35:
+                            seen.add(vid)
+                            raw_title = "".join(r.get("text", "") for r in (v.get("title") or {}).get("runs") or [])
+                            channel = "".join(r.get("text", "") for r in (v.get("ownerText") or {}).get("runs") or [])
+                            artist, title = extract_artist_and_title(
+                                {"title": raw_title, "channel": channel}, query
+                            )
+                            score, _ = score_candidate(raw_title, channel, dur, query)
+                            results.append({
+                                "id": vid,
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                                "artist": artist,
+                                "title": title,
+                                "raw_title": raw_title,
+                                "channel": channel,
+                                "duration": dur,
+                                "duration_str": format_duration(dur),
+                                "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                                "source": "YouTube",
+                                "_score": score,
+                            })
+                for val in obj.values():
+                    walk(val)
+            elif isinstance(obj, list):
+                for val in obj:
+                    walk(val)
 
-        duration = entry.get("duration")
-        if duration and int(duration) <= 35:
-            continue
+        walk(data)
+    except Exception as e:
+        tlog("WARN", f"YouTube HTTP search error: {e}")
 
-        artist, title = extract_artist_and_title(entry, original_query)
-        thumbnail = entry.get("thumbnail")
-        if not thumbnail and entry.get("thumbnails"):
-            thumbnail = entry["thumbnails"][-1].get("url")
-        if not thumbnail and vid_id:
-            thumbnail = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+    results.sort(key=lambda x: x["_score"], reverse=True)
+    for r in results:
+        r.pop("_score", None)
+    return results[:limit]
 
-        results.append({
-            "id": vid_id or extract_youtube_id(url),
-            "url": url,
-            "artist": artist,
-            "title": title,
-            "duration": duration,
-            "duration_str": format_duration(duration),
-            "thumbnail": thumbnail or "",
-            "source": "YouTube",
-            "_score": score_youtube_candidate(entry, original_query, target_duration),
-        })
 
+async def get_audius_host() -> str:
+    now = time.time()
+    if now - AUDIUS_HOST_CACHE["ts"] < 1800 and AUDIUS_HOST_CACHE["host"]:
+        return AUDIUS_HOST_CACHE["host"]
+    try:
+        assert bot.session is not None
+        async with bot.session.get("https://api.audius.co", timeout=aiohttp.ClientTimeout(total=4)) as r:
+            if r.status == 200:
+                hosts = (await r.json(content_type=None)).get("data") or []
+                if hosts:
+                    AUDIUS_HOST_CACHE["host"] = hosts[0]
+                    AUDIUS_HOST_CACHE["ts"] = now
+    except Exception:
+        pass
+    return AUDIUS_HOST_CACHE["host"]
+
+
+async def search_audius_candidates(
+    query: str, ref_artist: str, ref_title: str, ref_duration: int | None, limit: int = 5
+) -> list[dict]:
+    """Searches Audius public JSON API (~0.6s, pure HTTP, direct 320 kbps MP3 streams)."""
+    results = []
+    try:
+        assert bot.session is not None
+        host = await get_audius_host()
+        url = f"{host}/v1/tracks/search?query={quote(query)}&app_name=tg_music_bot"
+        async with bot.session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json(content_type=None)
+            for item in (data.get("data") or [])[:limit]:
+                tid = item.get("id")
+                dur = item.get("duration") or 0
+                if not tid or int(dur) <= 40:
+                    continue
+                if item.get("is_stream_gated"):
+                    continue
+                raw_title = item.get("title") or query
+                uploader = (item.get("user") or {}).get("name") or "Unknown Artist"
+                artist, title = extract_artist_and_title({"title": raw_title, "uploader": uploader}, query)
+                score, is_strict = score_candidate(
+                    raw_title, uploader, dur, query, ref_artist, ref_title, ref_duration
+                )
+                artwork = (item.get("artwork") or {}).get("480x480") or ""
+                results.append({
+                    "id": f"audius:{tid}",
+                    "url": f"{host}/v1/tracks/{tid}/stream?app_name=tg_music_bot",
+                    "artist": artist,
+                    "title": title,
+                    "raw_title": raw_title,
+                    "channel": uploader,
+                    "duration": int(dur),
+                    "duration_str": format_duration(dur),
+                    "thumbnail": artwork,
+                    "source": "Audius",
+                    "_score": score,
+                    "_strict": is_strict,
+                })
+    except Exception as e:
+        tlog("WARN", f"Audius search error: {e}")
     return results
 
 
-def find_candidate_tracks_sync(query: str, target_duration: int | None = None) -> list[dict]:
-    """
-    Finds ranked original YouTube studio audio candidates for direct downloads.
-    Searches official audio first, then general YouTube, filtering out remixes/slowed versions.
-    """
-    start_t = time.perf_counter()
-    queries = [
-        f"ytsearch6:{query} official audio",
-        f"ytsearch6:{query}",
-    ]
+async def run_ytdlp_cli(args: list[str], timeout_sec: int = 90) -> tuple[int, str, str]:
+    """Runs yt-dlp as a short-lived subprocess so Linux frees 100% of its RAM immediately on exit."""
+    if not YTDLP_BIN:
+        raise RuntimeError("yt-dlp binary not found")
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["MALLOC_ARENA_MAX"] = "2"
+    env["NODE_OPTIONS"] = "--max-old-space-size=160"
 
-    by_id: dict[str, dict] = {}
-    for yt_q in queries:
-        try:
-            tlog("SEARCH", f"Checking {Colors.BOLD}YouTube{Colors.RESET} ({yt_q})...")
-            items = _youtube_search_raw(yt_q, query, target_duration)
-            for item in items:
-                key = item.get("id") or item["url"]
-                if key not in by_id or item["_score"] > by_id[key]["_score"]:
-                    by_id[key] = item
-        except Exception as e:
-            tlog("WARN", f"YouTube lookup error ({yt_q}): {e}")
-
-    ranked = sorted(by_id.values(), key=lambda x: x["_score"], reverse=True)
-    for r in ranked:
-        r.pop("_score", None)
-
-    elapsed = time.perf_counter() - start_t
-    tlog(
-        "SEARCH",
-        f"Prepared {Colors.GREEN}{len(ranked)}{Colors.RESET} YouTube original candidates in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
+    proc = await asyncio.create_subprocess_exec(
+        YTDLP_BIN,
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
-    return ranked
-
-
-def search_tracks_sync(query: str) -> list[dict]:
-    """Searches YouTube for chat pagination & Mini App, ranking studio originals first."""
-    start_t = time.perf_counter()
-    yt_query = f"ytsearch{MAX_SEARCH_RESULTS}:{query}"
-
-    collected: list[dict] = []
-    seen: set[str] = set()
     try:
-        tlog("SEARCH", f"Querying {Colors.BOLD}YouTube{Colors.RESET} ({yt_query})...")
-        items = _youtube_search_raw(yt_query, query)
-        for item in items:
-            key = item.get("id") or item["url"]
-            if key in seen:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise RuntimeError(f"yt-dlp timed out after {timeout_sec}s")
+    return proc.returncode or 0, stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
+
+
+async def search_soundcloud_candidates(
+    query: str, ref_artist: str, ref_title: str, ref_duration: int | None, limit: int = 6
+) -> list[dict]:
+    """Searches SoundCloud via short-lived yt-dlp subprocess (auto-handles client_id, 0 MB RAM retained)."""
+    if not YTDLP_BIN:
+        return []
+    results = []
+    try:
+        args = ["--flat-playlist", "--dump-single-json", "--no-warnings", f"scsearch{limit}:{query}"]
+        rc, out, _ = await run_ytdlp_cli(args, timeout_sec=18)
+        if rc != 0 or not out.strip():
+            return []
+        info = json.loads(out)
+        for entry in info.get("entries") or []:
+            if not entry:
                 continue
-            seen.add(key)
-            collected.append(item)
+            url = entry.get("url") or entry.get("webpage_url")
+            dur = entry.get("duration") or 0
+            if not url or int(dur) <= 40:
+                continue
+            raw_title = entry.get("title") or query
+            uploader = entry.get("uploader") or entry.get("channel") or "Unknown Artist"
+            artist, title = extract_artist_and_title({"title": raw_title, "uploader": uploader}, query)
+            score, is_strict = score_candidate(
+                raw_title, uploader, dur, query, ref_artist, ref_title, ref_duration
+            )
+            thumb = entry.get("thumbnail") or ""
+            if not thumb and entry.get("thumbnails"):
+                thumb = entry["thumbnails"][-1].get("url") or ""
+            results.append({
+                "id": f"sc:{entry.get('id') or uuid.uuid4().hex[:8]}",
+                "url": url,
+                "artist": artist,
+                "title": title,
+                "raw_title": raw_title,
+                "channel": uploader,
+                "duration": int(dur),
+                "duration_str": format_duration(dur),
+                "thumbnail": thumb,
+                "source": "SoundCloud",
+                "_score": score,
+                "_strict": is_strict,
+            })
     except Exception as e:
-        tlog("WARN", f"Search error on YouTube: {e}")
+        tlog("WARN", f"SoundCloud search error: {e}")
+    return results
 
-    # Rank studio originals / official audio at the top, pushing remixes/slowed down
-    collected.sort(key=lambda x: x["_score"], reverse=True)
-    for item in collected:
-        item.pop("_score", None)
 
-    elapsed = time.perf_counter() - start_t
+async def search_tracks_async(query: str) -> list[dict]:
+    """Fast chat & Mini App search (~0.6s): pure-HTTP YouTube first, Audius/SoundCloud backup if empty."""
+    t0 = time.perf_counter()
+    tlog("SEARCH", f"Querying {Colors.BOLD}YouTube{Colors.RESET} ({query})...")
+    tracks = await search_youtube_http(query, limit=MAX_SEARCH_RESULTS)
+    if not tracks:
+        tlog("WARN", "YouTube HTTP search returned empty, falling back to Audius + SoundCloud...")
+        aud, sc = await asyncio.gather(
+            search_audius_candidates(query, "", "", None, limit=10),
+            search_soundcloud_candidates(query, "", "", None, limit=10),
+        )
+        tracks = sorted(aud + sc, key=lambda x: x.get("_score", 0), reverse=True)
+        for tr in tracks:
+            tr.pop("_score", None)
+            tr.pop("_strict", None)
+    elapsed = time.perf_counter() - t0
     tlog(
         "SEARCH",
-        f"Search summary: {Colors.BOLD}{len(collected[:MAX_SEARCH_RESULTS])}{Colors.RESET} YouTube tracks found in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
+        f"Search summary: {Colors.BOLD}{len(tracks[:MAX_SEARCH_RESULTS])}{Colors.RESET} tracks found in {Colors.YELLOW}{elapsed:.2f}s{Colors.RESET}",
     )
-    return collected[:MAX_SEARCH_RESULTS]
+    return tracks[:MAX_SEARCH_RESULTS]
 
 
 # =====================================================================
-# ⬇️ YOUTUBE AUDIO DOWNLOADER ENGINE (ISOLATED TMP + FFMPEG + RETRIES)
+# ⬇️ MULTI-SOURCE DOWNLOAD ENGINE (OPTION A: FAST STRICT SC/AUDIUS -> YT -> FALLBACK)
 # =====================================================================
-def _find_audio_in_dir(folder: str, preferred_ext: str | None = None) -> str | None:
+def _find_audio_in_dir(folder: str) -> str | None:
     audio_exts = {".m4a", ".mp3", ".opus", ".webm", ".ogg", ".aac", ".flac", ".wav"}
     files = [
         os.path.join(folder, name)
         for name in os.listdir(folder)
         if os.path.isfile(os.path.join(folder, name))
     ]
-    if preferred_ext:
-        for p in files:
-            if os.path.splitext(p)[1].lower() == f".{preferred_ext.lower()}":
-                return p
     for p in files:
         if os.path.splitext(p)[1].lower() in audio_exts:
             return p
     return files[0] if files else None
 
 
-def _convert_audio_low_ram(src_path: str, target_fmt: str) -> str:
-    """Single-threaded low-RAM FFmpeg conversion (only called if source isn't already target_fmt)."""
+async def convert_audio_low_ram(src_path: str, target_fmt: str) -> str:
+    """Single-threaded low-RAM FFmpeg conversion (only runs when source isn't already mp3/m4a)."""
+    if not FFMPEG_PATH:
+        return src_path
     out_path = os.path.splitext(src_path)[0] + f".{target_fmt}"
     if os.path.abspath(out_path) == os.path.abspath(src_path):
         out_path = os.path.splitext(src_path)[0] + f"_conv.{target_fmt}"
@@ -738,22 +1096,17 @@ def _convert_audio_low_ram(src_path: str, target_fmt: str) -> str:
         else ["-c:a", "aac", "-b:a", f"{AUDIO_BITRATE}k", "-movflags", "+faststart"]
     )
     cmd = [
-        FFMPEG_PATH,
-        "-y",
-        "-loglevel",
-        "error",
-        "-threads",
-        "1",
-        "-i",
-        src_path,
-        "-vn",
-        *codec_args,
-        out_path,
+        FFMPEG_PATH, "-y", "-loglevel", "error", "-threads", "1",
+        "-i", src_path, "-vn", *codec_args, out_path,
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise RuntimeError("FFmpeg conversion timed out")
     if proc.returncode != 0 or not os.path.exists(out_path):
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"FFmpeg conversion failed: {err[:250]}")
+        raise RuntimeError(f"FFmpeg error: {stderr.decode('utf-8', errors='replace').strip()[:200]}")
     try:
         os.remove(src_path)
     except OSError:
@@ -761,242 +1114,319 @@ def _convert_audio_low_ram(src_path: str, target_fmt: str) -> str:
     return out_path
 
 
-def download_raw_audio_sync(url: str) -> dict:
-    """
-    Downloads original audio directly from YouTube with minimal RAM footprint:
-    - Uses QuickJS-ng (~8 MB) + yt-dlp modern clients (+ cookies if YT_COOKIES_B64 is set)
-    - Downloads inside an isolated per-job temp folder (cleaned up by caller)
-    - Zero re-encoding (no FFmpeg spawned at all!) when YouTube already gives .m4a and AUDIO_FORMAT=m4a
-    - Single-threaded low-RAM FFmpeg fallback only if YouTube serves .webm/.opus or AUDIO_FORMAT=mp3
-    """
-    job_id = uuid.uuid4().hex[:12]
-    tmp_dir = os.path.join(DOWNLOAD_DIR, ".tmp", job_id)
-    os.makedirs(tmp_dir, exist_ok=True)
+async def download_audius_direct(cand: dict, tmp_dir: str) -> dict:
+    """Streams direct MP3 from Audius via aiohttp (~1.3s, ~35 MB RAM, zero subprocesses!)."""
+    assert bot.session is not None
+    filepath = os.path.join(tmp_dir, "track.mp3")
+    timeout = aiohttp.ClientTimeout(total=40)
+    async with bot.session.get(cand["url"], timeout=timeout) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"Audius HTTP {resp.status}")
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype or "application/json" in ctype:
+            raise RuntimeError(f"Audius returned non-audio ({ctype})")
+        total = 0
+        with open(filepath, "wb") as f:
+            async for chunk in resp.content.iter_chunked(65536):
+                total += len(chunk)
+                if total > 50 * 1024 * 1024:
+                    raise RuntimeError("Audius file exceeds 50 MB")
+                f.write(chunk)
+    if not os.path.exists(filepath) or os.path.getsize(filepath) < 50_000:
+        raise RuntimeError("Audius stream too small / empty")
+    return {
+        "filepath": filepath,
+        "ext": "mp3",
+        "duration": cand.get("duration"),
+        "abr": None,
+        "source": "Audius",
+    }
 
+
+async def download_via_ytdlp_cli(url: str, tmp_dir: str, is_youtube: bool) -> dict:
+    """Downloads audio via short-lived yt-dlp CLI subprocess (all RAM reclaimed instantly on exit)."""
     target_fmt = AUDIO_FORMAT if AUDIO_FORMAT in ("m4a", "mp3") else "m4a"
     has_cookies = bool(COOKIES_FILE and os.path.exists(COOKIES_FILE))
 
-    client_strategies = (
-        [None, ["web", "tv_downgraded"]] if has_cookies else [None, ["android_vr", "mweb"]]
+    # Build client strategies for YouTube; SoundCloud needs no player_client override
+    strategies: list[str | None] = (
+        ([None, "web,tv_downgraded"] if has_cookies else [None, "android_vr,mweb"])
+        if is_youtube
+        else [None]
     )
 
-    last_error = None
-    for idx, clients in enumerate(client_strategies, start=1):
+    last_err = "Download failed"
+    for idx, clients in enumerate(strategies, start=1):
         for f in os.listdir(tmp_dir):
             try:
                 os.remove(os.path.join(tmp_dir, f))
             except OSError:
                 pass
 
-        ydl_opts = base_ydl_opts()
-        ydl_opts.update({
-            "format": "bestaudio[ext=m4a]/bestaudio/best" if target_fmt == "m4a" else "bestaudio/best",
-            "paths": {"home": tmp_dir},
-            "outtmpl": f"{job_id}.%(ext)s",
-        })
+        fmt_expr = (
+            "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+            if target_fmt == "m4a"
+            else "bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio/best"
+        )
+        args = [
+            "--no-warnings",
+            "--no-playlist",
+            "--no-progress",
+            "--socket-timeout", "20",
+            "--retries", "2",
+            "--fragment-retries", "2",
+            "--http-chunk-size", "10M",
+            "--cache-dir", YTDLP_CACHE_DIR,
+            "-f", fmt_expr,
+            "-P", f"home:{tmp_dir}",
+            "-o", "track.%(ext)s",
+            "--print", "after_move:YTAD_OUT|%(filepath)s|%(duration)s|%(abr)s",
+        ]
+        if FFMPEG_PATH:
+            args += ["--ffmpeg-location", FFMPEG_PATH]
+        if is_youtube and JS_RUNTIME:
+            args += ["--js-runtimes", f"{JS_RUNTIME[0]}:{JS_RUNTIME[1]}"]
+        if is_youtube and YT_PROXY:
+            args += ["--proxy", YT_PROXY]
+        if is_youtube and has_cookies and COOKIES_FILE:
+            args += ["--cookies", COOKIES_FILE]
         if clients:
-            ydl_opts["extractor_args"] = {"youtube": {"player_client": clients}}
+            args += ["--extractor-args", f"youtube:player_client={clients}"]
+        args.append(url)
 
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if info.get("_type") == "playlist":
-                    info = next((e for e in (info.get("entries") or []) if e), info)
+        rc, out, err = await run_ytdlp_cli(args, timeout_sec=75)
+        if rc == 0:
+            filepath = None
+            duration = None
+            abr = None
+            for line in out.splitlines():
+                if line.startswith("YTAD_OUT|"):
+                    parts = line.split("|")
+                    if len(parts) >= 2 and os.path.exists(parts[1]):
+                        filepath = parts[1]
+                    if len(parts) >= 3 and parts[2] not in ("", "NA", "None"):
+                        try:
+                            duration = int(float(parts[2]))
+                        except ValueError:
+                            pass
+                    if len(parts) >= 4 and parts[3] not in ("", "NA", "None"):
+                        try:
+                            abr = float(parts[3])
+                        except ValueError:
+                            pass
+            if not filepath:
+                filepath = _find_audio_in_dir(tmp_dir)
+            if not filepath or not os.path.exists(filepath):
+                last_err = "Audio file missing after yt-dlp"
+                continue
 
-                filepath = None
-                for rd in info.get("requested_downloads") or []:
-                    if rd.get("filepath") and os.path.exists(rd["filepath"]):
-                        filepath = rd["filepath"]
-                        break
-                if not filepath:
-                    filepath = _find_audio_in_dir(tmp_dir)
-                if not filepath or not os.path.exists(filepath):
-                    raise FileNotFoundError("Audio file not found on disk after yt-dlp finished.")
+            ext = os.path.splitext(filepath)[1].lstrip(".").lower()
+            # Keep native .m4a or .mp3 without re-encoding! Only convert webm/opus/ogg -> target_fmt.
+            if ext not in ("m4a", "mp3"):
+                filepath = await convert_audio_low_ram(filepath, target_fmt)
+                ext = target_fmt
+            elif AUDIO_FORMAT == "mp3" and ext != "mp3":
+                filepath = await convert_audio_low_ram(filepath, "mp3")
+                ext = "mp3"
 
-                ext = os.path.splitext(filepath)[1].lstrip(".").lower()
-                if ext != target_fmt and FFMPEG_PATH:
-                    filepath = _convert_audio_low_ram(filepath, target_fmt)
-                    ext = target_fmt
+            return {
+                "filepath": filepath,
+                "ext": ext,
+                "duration": duration,
+                "abr": abr,
+                "source": "YouTube" if is_youtube else "SoundCloud",
+            }
 
-                artist, title = extract_artist_and_title(info)
-                thumbnail = info.get("thumbnail") or ""
-                if not thumbnail and info.get("thumbnails"):
-                    thumbnail = info["thumbnails"][-1].get("url") or ""
+        clean_err = re.sub(r"\x1b\[[0-9;]*m", "", err or out).strip().splitlines()
+        last_err = clean_err[-1][:260] if clean_err else f"exit code {rc}"
+        if idx < len(strategies):
+            tlog("WARN", f"YouTube strategy #{idx} failed ({last_err}). Trying fallback client...")
 
-                return {
-                    "video_id": info.get("id") or extract_youtube_id(url),
-                    "filepath": filepath,
-                    "tmp_dir": tmp_dir,
-                    "artist": artist,
-                    "title": title,
-                    "duration": info.get("duration"),
-                    "ext": ext or target_fmt,
-                    "abr": info.get("abr"),
-                    "thumbnail": thumbnail,
-                }
-        except Exception as err:
-            last_error = err
-            if idx < len(client_strategies):
-                tlog("WARN", f"YouTube strategy #{idx} failed ({err}). Trying fallback client strategy...")
-            continue
-
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    raise last_error or RuntimeError("YouTube download failed")
+    raise RuntimeError(last_err)
 
 
 async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: str = ""):
     """
-    Downloads the original track directly from YouTube,
-    embeds official iTunes metadata & cover art, sends to Telegram,
-    caches Telegram file_id (no MP3 kept on disk), and deletes all temp files.
+    Option A multi-source pipeline (Zero OOM, fast originals):
+      0. Instant Telegram file_id cache (~0.2s)
+      1. Official iTunes metadata + duration + 600x600 cover art
+      2. STRICT original match on Audius / SoundCloud (~1-3s, zero cookies, ~45 MB RAM)
+      3. YouTube original via short-lived yt-dlp subprocess (~180 MB peak -> 35 MB after)
+      4. Graceful fallback to best available SoundCloud/Audius candidate if YouTube fails
     """
     init_artist = track_data.get("artist") or "Unknown Artist"
     init_title = track_data.get("title") or "Track"
-    sep = " - "
-    query_str = track_data.get("query") or f"{init_artist}{sep}{init_title}"
-
+    query_str = track_data.get("query") or (
+        f"{init_artist} - {init_title}" if init_artist != "Unknown Artist" else init_title
+    )
     display_name = (
-        f"{init_artist} — {init_title}"
-        if init_artist != "Unknown Artist"
-        else query_str
+        f"{init_artist} — {init_title}" if init_artist != "Unknown Artist" else query_str
     )
 
-    progress_msg = await bot.send_message(
-        chat_id=chat_id,
-        text=f"⬇️ Downloading: {display_name}...",
-    )
-    tmp_dir = None
+    progress_msg = await bot.send_message(chat_id, f"⬇️ Downloading: {display_name}...")
+    progress_msg_id = progress_msg["message_id"]
+    tmp_dir = os.path.join(DOWNLOAD_DIR, ".tmp", uuid.uuid4().hex[:12])
 
     try:
-        # Fast path: if we already have this YouTube video cached in Telegram, deliver instantly!
+        # Step 0: Check Telegram file_id cache first!
         direct_vid_id = track_data.get("id") or extract_youtube_id(track_data.get("url") or "")
-        cached = get_cached_file_id(direct_vid_id)
+        yt_cache_key = f"yt:{direct_vid_id}" if direct_vid_id and not str(direct_vid_id).startswith(("sc:", "audius:")) else None
+        text_cache_key = make_track_cache_key(init_artist, init_title) if init_artist != "Unknown Artist" else None
+
+        cached = get_cached_file_id(yt_cache_key, text_cache_key)
         if cached:
-            tlog(
-                "CACHE",
-                f"Instant cache hit for [{direct_vid_id}] ➔ delivering to chat {chat_id} {user_label}",
-            )
+            tlog("CACHE", f"Instant cache hit ➔ delivering to chat {chat_id} {user_label}")
             try:
-                await bot.send_audio(chat_id=chat_id, audio=cached["file_id"])
-                await progress_msg.delete()
+                await bot.send_audio_cached(chat_id, cached["file_id"])
+                await bot.delete_message(chat_id, progress_msg_id)
                 return
-            except Exception as cache_err:
-                tlog("WARN", f"Cached file_id failed ({cache_err}), re-downloading from YouTube...")
+            except Exception as ce:
+                tlog("WARN", f"Cached file_id expired ({ce}), downloading fresh...")
 
-        # Lookup official iTunes metadata first (gives clean artist/title/album/cover + exact duration for matching)
+        # Step 1: Fetch official iTunes reference (artist, title, album, exact duration, 600x600 cover)
         itunes_meta = await fetch_itunes_metadata(init_artist, init_title, query_str)
-        target_dur = itunes_meta.get("duration")
+        ref_artist = itunes_meta["artist"] if itunes_meta["found"] else init_artist
+        ref_title = itunes_meta["title"] if itunes_meta["found"] else init_title
+        ref_duration = itunes_meta.get("duration") or track_data.get("duration")
+        search_q = (
+            f"{ref_artist} {ref_title}".strip()
+            if ref_artist != "Unknown Artist"
+            else query_str
+        )
 
-        candidates = []
-        if track_data.get("url"):
-            candidates.append(track_data)
+        # Check cache again with official iTunes artist+title!
+        itunes_cache_key = make_track_cache_key(ref_artist, ref_title) if itunes_meta["found"] else None
+        if itunes_cache_key and itunes_cache_key != text_cache_key:
+            cached = get_cached_file_id(itunes_cache_key)
+            if cached:
+                tlog("CACHE", f"Instant cache hit (iTunes match) ➔ chat {chat_id} {user_label}")
+                try:
+                    await bot.send_audio_cached(chat_id, cached["file_id"])
+                    await bot.delete_message(chat_id, progress_msg_id)
+                    return
+                except Exception:
+                    pass
 
-        # If no direct URL (or as YouTube backups if primary video is region-locked), search YouTube originals
-        if not candidates:
-            yt_candidates = await asyncio.to_thread(find_candidate_tracks_sync, query_str, target_dur)
-            candidates.extend(yt_candidates)
-        else:
-            # Keep 2 backup YouTube originals only if primary fails
-            pass
+        # Start cover art download in background while searching/downloading audio!
+        cover_task = asyncio.create_task(download_image_bytes(itunes_meta.get("cover_url") or ""))
 
-        if not candidates:
-            tlog("WARN", f"No YouTube audio streams found for: \"{query_str}\"")
-            await progress_msg.edit_text("❌ Could not find an audio stream for this song.")
-            return
-
-        raw_result = None
-        used_candidate = None
+        os.makedirs(tmp_dir, exist_ok=True)
+        dl_result = None
+        used_cand = None
         dl_time = 0.0
 
         async with DOWNLOAD_SEMAPHORE:
-            # Try selected URL first; if it fails, fetch YouTube backup candidates on demand
-            tried_urls: set[str] = set()
-            attempt_idx = 0
+            # Step 2: Search Audius (pure HTTP) + SoundCloud (short-lived CLI) IN PARALLEL
+            tlog("SEARCH", f"Checking fast sources (Audius + SoundCloud) for: {Colors.BOLD}{search_q}{Colors.RESET}")
+            audius_cands, sc_cands = await asyncio.gather(
+                search_audius_candidates(search_q, ref_artist, ref_title, ref_duration, limit=5),
+                search_soundcloud_candidates(search_q, ref_artist, ref_title, ref_duration, limit=6),
+            )
+            fast_all = sorted(audius_cands + sc_cands, key=lambda x: (x["_strict"], x["_score"]), reverse=True)
+            strict_fast = [c for c in fast_all if c["_strict"]]
+            non_strict_fast = [c for c in fast_all if not c["_strict"]]
 
-            while attempt_idx < 3:
-                if attempt_idx >= len(candidates):
-                    # Lazy-load backup YouTube candidates only if primary failed
-                    if attempt_idx == 1 and track_data.get("url"):
-                        backups = await asyncio.to_thread(find_candidate_tracks_sync, query_str, target_dur)
-                        for b in backups:
-                            if b["url"] not in tried_urls:
-                                candidates.append(b)
-                    if attempt_idx >= len(candidates):
-                        break
-
-                cand = candidates[attempt_idx]
-                attempt_idx += 1
-                cand_url = cand["url"]
-                if cand_url in tried_urls:
-                    continue
-                tried_urls.add(cand_url)
-
-                # Also check Telegram file_id cache for resolved YouTube candidate
-                cand_vid_id = cand.get("id") or extract_youtube_id(cand_url)
-                cached = get_cached_file_id(cand_vid_id)
-                if cached:
-                    tlog("CACHE", f"Instant cache hit for [{cand_vid_id}] ➔ chat {chat_id}")
-                    try:
-                        await bot.send_audio(chat_id=chat_id, audio=cached["file_id"])
-                        await progress_msg.delete()
-                        return
-                    except Exception:
-                        pass
-
+            # 2a. Try STRICT original matches on Audius / SoundCloud first (1-3s, zero cookies, ~45 MB RAM!)
+            for cand in strict_fast[:2]:
+                src = cand["source"]
                 tlog(
                     "DL",
-                    f"Attempt #{attempt_idx} [{Colors.BOLD}YouTube{Colors.RESET}] for [Chat: {chat_id}] {user_label} ➔ "
-                    f"{Colors.BOLD}{init_artist} — {init_title}{Colors.RESET} │ URL: {Colors.GRAY}{cand_url}{Colors.RESET}",
+                    f"Fast exact match [{Colors.BOLD}{src}{Colors.RESET}] (score={cand['_score']}, {cand['duration_str']}) "
+                    f"➔ {Colors.BOLD}{cand['artist']} — {cand['title']}{Colors.RESET}",
                 )
                 try:
-                    dl_start = time.perf_counter()
-                    raw_result = await asyncio.to_thread(download_raw_audio_sync, cand_url)
-                    dl_time = time.perf_counter() - dl_start
-                    used_candidate = cand
-                    tmp_dir = raw_result.get("tmp_dir")
+                    t0 = time.perf_counter()
+                    if src == "Audius":
+                        dl_result = await download_audius_direct(cand, tmp_dir)
+                    else:
+                        dl_result = await download_via_ytdlp_cli(cand["url"], tmp_dir, is_youtube=False)
+                    dl_time = time.perf_counter() - t0
+                    used_cand = cand
                     break
                 except Exception as err:
-                    tlog("WARN", f"YouTube attempt #{attempt_idx} failed ({err}).")
-                    continue
+                    tlog("WARN", f"Fast source [{src}] failed ({err}). Continuing...")
 
-        if not raw_result or not used_candidate:
-            raise RuntimeError("YouTube failed to download the audio stream.")
+            # 2b. Step 3: If no strict match on Audius/SoundCloud, download original from YouTube (subprocess!)
+            if not dl_result:
+                yt_urls = []
+                if track_data.get("url") and "youtube.com" in str(track_data["url"]):
+                    yt_urls.append(track_data)
+                if not yt_urls:
+                    yt_found = await search_youtube_http(f"{search_q} official audio", limit=4)
+                    if not yt_found:
+                        yt_found = await search_youtube_http(search_q, limit=4)
+                    yt_urls.extend(yt_found[:2])
 
-        filepath = raw_result["filepath"]
+                for idx, cand in enumerate(yt_urls[:2], start=1):
+                    tlog(
+                        "DL",
+                        f"Attempt #{idx} [{Colors.BOLD}YouTube{Colors.RESET}] for [Chat: {chat_id}] {user_label} ➔ "
+                        f"{Colors.BOLD}{ref_artist} — {ref_title}{Colors.RESET} │ URL: {Colors.GRAY}{cand['url']}{Colors.RESET}",
+                    )
+                    try:
+                        t0 = time.perf_counter()
+                        dl_result = await download_via_ytdlp_cli(cand["url"], tmp_dir, is_youtube=True)
+                        dl_time = time.perf_counter() - t0
+                        used_cand = cand
+                        break
+                    except Exception as err:
+                        tlog("WARN", f"YouTube attempt #{idx} failed ({err}).")
+
+            # 2c. Step 4: Fallback to best non-strict SoundCloud / Audius candidate if YouTube is unavailable
+            if not dl_result and non_strict_fast:
+                for cand in non_strict_fast[:2]:
+                    src = cand["source"]
+                    tlog(
+                        "WARN",
+                        f"YouTube unavailable — falling back to best [{Colors.BOLD}{src}{Colors.RESET}] match "
+                        f"(score={cand['_score']}, {cand['duration_str']}): {cand['raw_title']}",
+                    )
+                    try:
+                        t0 = time.perf_counter()
+                        if src == "Audius":
+                            dl_result = await download_audius_direct(cand, tmp_dir)
+                        else:
+                            dl_result = await download_via_ytdlp_cli(cand["url"], tmp_dir, is_youtube=False)
+                        dl_time = time.perf_counter() - t0
+                        used_cand = cand
+                        break
+                    except Exception as err:
+                        tlog("WARN", f"Fallback [{src}] failed ({err}).")
+
+        if not dl_result or not used_cand:
+            cover_task.cancel()
+            raise RuntimeError("All sources (Audius, SoundCloud, YouTube) failed to download the track.")
+
+        filepath = dl_result["filepath"]
+        ext = dl_result["ext"]
         file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
-        ext = raw_result["ext"]
-        abr = f"~{int(raw_result['abr'])} kbps" if raw_result.get("abr") else "original"
+        abr = f"~{int(dl_result['abr'])} kbps" if dl_result.get("abr") else "original"
 
         tlog(
             "DL",
-            f"Stream downloaded from [{Colors.BOLD}YouTube{Colors.RESET}] "
+            f"Stream downloaded from [{Colors.BOLD}{dl_result['source']}{Colors.RESET}] "
             f"in {Colors.YELLOW}{dl_time:.2f}s{Colors.RESET} │ "
             f"Format: {Colors.CYAN}.{ext}{Colors.RESET} │ Bitrate: {abr} │ "
             f"Size: {Colors.GREEN}{file_size_mb:.2f} MB{Colors.RESET}",
         )
 
         if file_size_mb > 49.5:
+            cover_task.cancel()
             tlog("WARN", f"File exceeds Telegram limit ({file_size_mb:.2f} MB). Upload aborted.")
-            await progress_msg.edit_text("⚠️ File exceeds Telegram's 50 MB limit. Please choose another song.")
+            await bot.edit_message_text(
+                chat_id, progress_msg_id, "⚠️ File exceeds Telegram's 50 MB limit. Please choose another song."
+            )
             return
 
-        artist = init_artist if init_artist != "Unknown Artist" else (used_candidate.get("artist") or raw_result["artist"])
-        title = init_title if init_title != "Unknown Track" else (used_candidate.get("title") or raw_result["title"])
-
-        if itunes_meta.get("found"):
-            if itunes_meta.get("artist"):
-                artist = itunes_meta["artist"]
-            if itunes_meta.get("title"):
-                title = itunes_meta["title"]
+        # Clean official metadata (always prefer iTunes -> user selection -> source)
+        artist = ref_artist if ref_artist != "Unknown Artist" else used_cand.get("artist", "Unknown Artist")
+        title = ref_title if ref_title != "Unknown Track" else used_cand.get("title", "Track")
         album = itunes_meta.get("album") or ""
 
-        cover_url = (
-            itunes_meta.get("cover_url")
-            or track_data.get("thumbnail")
-            or used_candidate.get("thumbnail")
-            or raw_result.get("thumbnail")
-        )
-        cover_bytes = await download_image_bytes(cover_url)
+        cover_bytes = await cover_task
+        if not cover_bytes:
+            fallback_thumb = track_data.get("thumbnail") or used_cand.get("thumbnail") or ""
+            cover_bytes = await download_image_bytes(fallback_thumb)
         cover_kb = f"{len(cover_bytes) / 1024:.1f} KB" if cover_bytes else "none"
 
         tlog(
@@ -1011,42 +1441,56 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
             tlog("META", f"Internal tags and cover art embedded into {Colors.CYAN}.{ext}{Colors.RESET} file")
 
         safe_filename = f"{clean_filename(f'{artist} - {title}')}.{ext}"
-        audio_file = FSInputFile(filepath, filename=safe_filename)
-        thumb_file = BufferedInputFile(cover_bytes, filename="cover.jpg") if cover_bytes else None
-        duration_val = raw_result.get("duration") or used_candidate.get("duration") or track_data.get("duration")
+        duration_val = dl_result.get("duration") or used_cand.get("duration") or ref_duration
 
         send_start = time.perf_counter()
-        sent_msg = await bot.send_audio(
+        sent_msg = await bot.send_audio_file(
             chat_id=chat_id,
-            audio=audio_file,
+            filepath=filepath,
+            filename=safe_filename,
             performer=artist,
             title=title,
-            thumbnail=thumb_file,
             duration=int(duration_val) if duration_val else None,
+            thumbnail_bytes=cover_bytes,
         )
         send_time = time.perf_counter() - send_start
 
-        # Save Telegram file_id to SQLite cache (the actual audio file is deleted in finally)
-        vid_id = raw_result.get("video_id") or direct_vid_id
-        if sent_msg and sent_msg.audio and vid_id:
-            save_cached_file_id(vid_id, sent_msg.audio.file_id, artist, title, int(duration_val) if duration_val else None)
+        # Save Telegram file_id to SQLite cache (instant re-delivery, 0 MP3 stored on disk)
+        audio_obj = sent_msg.get("audio") or {}
+        if audio_obj.get("file_id"):
+            used_yt_id = extract_youtube_id(used_cand.get("url") or "")
+            save_cached_file_id(
+                [
+                    yt_cache_key,
+                    f"yt:{used_yt_id}" if used_yt_id else None,
+                    text_cache_key,
+                    itunes_cache_key,
+                    make_track_cache_key(artist, title),
+                ],
+                audio_obj["file_id"],
+                artist,
+                title,
+                int(duration_val) if duration_val else None,
+            )
 
         tlog(
             "SEND",
             f"File \"{Colors.BOLD}{safe_filename}{Colors.RESET}\" delivered to chat {chat_id} in {Colors.YELLOW}{send_time:.2f}s{Colors.RESET}",
         )
-        await progress_msg.delete()
+        await bot.delete_message(chat_id, progress_msg_id)
 
     except Exception as e:
         tlog("ERROR", f"Failed to download/send track ({query_str}): {e}")
-        await progress_msg.edit_text("❌ Failed to download this track. Please try another song.")
+        try:
+            await bot.edit_message_text(
+                chat_id, progress_msg_id, "❌ Failed to download this track. Please try another song."
+            )
+        except Exception:
+            pass
     finally:
-        if tmp_dir and os.path.exists(tmp_dir):
-            try:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                tlog("CLEAN", f"Temporary folder deleted from disk: {os.path.basename(tmp_dir)}")
-            except OSError as e:
-                tlog("WARN", f"Failed to delete temporary folder: {e}")
+        if os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            tlog("CLEAN", f"Temporary folder deleted from disk: {os.path.basename(tmp_dir)}")
         gc.collect()
         ram = get_ram_mb()
         if ram is not None:
@@ -1082,7 +1526,7 @@ async def api_search(request: web.Request):
     if not query:
         return web.json_response({"ok": False, "error": "Empty query"}, status=400, headers=CORS_HEADERS)
 
-    tracks = await asyncio.to_thread(search_tracks_sync, query)
+    tracks = await search_tracks_async(query)
     return web.json_response({"ok": True, "results": tracks}, headers=CORS_HEADERS)
 
 
@@ -1108,12 +1552,12 @@ async def api_download(request: web.Request):
 
 
 # =====================================================================
-# 🤖 TELEGRAM BOT & PAGINATION LOGIC (100% UNCHANGED)
+# 🤖 TELEGRAM BOT UI & PAGINATION LOGIC (100% IDENTICAL TO ORIGINAL)
 # =====================================================================
-def build_pagination_keyboard(session_id: str, page: int) -> InlineKeyboardMarkup:
+def build_pagination_keyboard(session_id: str, page: int) -> dict:
     session = SEARCH_CACHE.get(session_id)
     if not session:
-        return InlineKeyboardMarkup(inline_keyboard=[])
+        return {"inline_keyboard": []}
 
     tracks = session["tracks"]
     total_pages = max(1, (len(tracks) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
@@ -1123,47 +1567,41 @@ def build_pagination_keyboard(session_id: str, page: int) -> InlineKeyboardMarku
     end_idx = start_idx + ITEMS_PER_PAGE
     page_tracks = tracks[start_idx:end_idx]
 
-    builder = InlineKeyboardBuilder()
-
+    rows = []
     for idx, track in enumerate(page_tracks, start=start_idx):
         dur_str = format_duration(track.get("duration"))
         btn_text = f"🎵 {track['artist']} — {track['title']} ({dur_str})"
         if len(btn_text) > 55:
             btn_text = btn_text[:52] + "..."
-
-        builder.row(
-            InlineKeyboardButton(
-                text=btn_text,
-                callback_data=f"dl:{session_id}:{idx}",
-            )
-        )
+        rows.append([{"text": btn_text, "callback_data": f"dl:{session_id}:{idx}"}])
 
     nav_buttons = []
     if page > 0:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️", callback_data=f"page:{session_id}:{page - 1}"))
+        nav_buttons.append({"text": "⬅️", "callback_data": f"page:{session_id}:{page - 1}"})
     else:
-        nav_buttons.append(InlineKeyboardButton(text="⏹", callback_data="noop"))
+        nav_buttons.append({"text": "⏹", "callback_data": "noop"})
 
-    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data="noop"))
+    nav_buttons.append({"text": f"📄 {page + 1}/{total_pages}", "callback_data": "noop"})
 
     if page < total_pages - 1:
-        nav_buttons.append(InlineKeyboardButton(text="➡️", callback_data=f"page:{session_id}:{page + 1}"))
+        nav_buttons.append({"text": "➡️", "callback_data": f"page:{session_id}:{page + 1}"})
     else:
-        nav_buttons.append(InlineKeyboardButton(text="⏹", callback_data="noop"))
+        nav_buttons.append({"text": "⏹", "callback_data": "noop"})
 
-    builder.row(*nav_buttons)
-    return builder.as_markup()
+    rows.append(nav_buttons)
+    return {"inline_keyboard": rows}
 
 
-async def run_chat_search(message: types.Message, query: str, source_tag: str = "USER"):
-    tlog(source_tag, f"{format_user(message.from_user)} ➔ Search: \"{Colors.YELLOW}{query}{Colors.RESET}\"")
+async def run_chat_search(chat_id: int, user: dict | None, query: str, source_tag: str = "USER"):
+    tlog(source_tag, f"{format_user(user)} ➔ Search: \"{Colors.YELLOW}{query}{Colors.RESET}\"")
     cleanup_cache()
-    status_msg = await message.answer(f"🔎 Searching: {query}...")
+    status_msg = await bot.send_message(chat_id, f"🔎 Searching: {query}...")
+    status_msg_id = status_msg["message_id"]
 
-    tracks = await asyncio.to_thread(search_tracks_sync, query)
+    tracks = await search_tracks_async(query)
     if not tracks:
         tlog("WARN", f"No results found for query \"{query}\".")
-        await status_msg.edit_text("❌ Nothing found. Try a different query.")
+        await bot.edit_message_text(chat_id, status_msg_id, "❌ Nothing found. Try a different query.")
         return
 
     session_id = uuid.uuid4().hex[:8]
@@ -1181,126 +1619,157 @@ async def run_chat_search(message: types.Message, query: str, source_tag: str = 
     )
 
     keyboard = build_pagination_keyboard(session_id, page=0)
-    await status_msg.edit_text(
+    await bot.edit_message_text(
+        chat_id,
+        status_msg_id,
         f"🎧 Results for \"{query}\".\nSelect a song from the list:",
         reply_markup=keyboard,
     )
 
 
-@dp.message(CommandStart())
-async def start_handler(message: types.Message):
-    tlog("USER", f"{format_user(message.from_user)} triggered /start")
-    kb = ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="🎧 Open Visual Search", web_app=WebAppInfo(url=WEBAPP_URL))]
-        ],
-        resize_keyboard=True,
-    )
-    await message.answer(
-        "Hi! Send me a song or artist name in the chat, or open the visual search using the button below.",
-        reply_markup=kb,
-    )
+async def handle_message(msg: dict):
+    chat_id = msg["chat"]["id"]
+    user = msg.get("from")
 
+    # 1. Mini App web_app_data
+    web_app_data = msg.get("web_app_data")
+    if web_app_data:
+        await bot.delete_message(chat_id, msg["message_id"])
+        raw_data = (web_app_data.get("data") or "").strip()
+        user_label = format_user(user)
+        tlog("WEBAPP", f"Direct download requested from Mini App by {user_label}: \"{Colors.YELLOW}{raw_data}{Colors.RESET}\"")
+        try:
+            payload = json.loads(raw_data)
+            if isinstance(payload, dict):
+                asyncio.create_task(download_and_send_to_user(chat_id, payload, user_label=user_label))
+                return
+        except json.JSONDecodeError:
+            pass
+        if raw_data:
+            artist, title = extract_artist_and_title({"title": raw_data}, raw_data)
+            asyncio.create_task(
+                download_and_send_to_user(
+                    chat_id, {"query": raw_data, "artist": artist, "title": title}, user_label=user_label
+                )
+            )
+        return
 
-@dp.message(F.web_app_data)
-async def web_app_data_handler(message: types.Message):
-    """Immediately deletes the service message and downloads the song selected in the Mini App."""
-    try:
-        await message.delete()
-    except Exception as e:
-        tlog("WARN", f"Could not delete service message: {e}")
+    text = (msg.get("text") or "").strip()
+    if not text:
+        return
 
-    raw_data = message.web_app_data.data.strip()
-    user_label = format_user(message.from_user)
-    tlog("WEBAPP", f"Direct download requested from Mini App by {user_label}: \"{Colors.YELLOW}{raw_data}{Colors.RESET}\"")
-
-    try:
-        payload = json.loads(raw_data)
-        if isinstance(payload, dict):
-            await download_and_send_to_user(message.chat.id, payload, user_label=user_label)
-            return
-    except json.JSONDecodeError:
-        pass
-
-    if raw_data:
-        artist, title = extract_artist_and_title({"title": raw_data}, raw_data)
-        track_info = {
-            "query": raw_data,
-            "artist": artist,
-            "title": title,
+    # 2. /start command
+    if text == "/start" or text.startswith("/start "):
+        tlog("USER", f"{format_user(user)} triggered /start")
+        kb = {
+            "keyboard": [[{"text": "🎧 Open Visual Search", "web_app": {"url": WEBAPP_URL}}]],
+            "resize_keyboard": True,
         }
-        await download_and_send_to_user(message.chat.id, track_info, user_label=user_label)
-
-
-@dp.message(F.text)
-async def search_handler(message: types.Message):
-    query = message.text.strip()
-    if query.startswith("/"):
-        return
-    await run_chat_search(message, query, source_tag="USER")
-
-
-@dp.callback_query(F.data == "noop")
-async def noop_callback(callback: types.CallbackQuery):
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("page:"))
-async def page_callback(callback: types.CallbackQuery):
-    _, session_id, page_str = callback.data.split(":")
-    session = SEARCH_CACHE.get(session_id)
-
-    if not session:
-        tlog("WARN", f"{format_user(callback.from_user)} tried to flip page on expired session [{session_id}]")
-        await callback.answer("⚠️ This search has expired. Please enter the song name again.", show_alert=True)
+        await bot.send_message(
+            chat_id,
+            "Hi! Send me a song or artist name in the chat, or open the visual search using the button below.",
+            reply_markup=kb,
+        )
         return
 
-    page = int(page_str)
-    total_pages = max(1, (len(session["tracks"]) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
-    tlog(
-        "PAGE",
-        f"{format_user(callback.from_user)} browsing session [{Colors.CYAN}{session_id}{Colors.RESET}] "
-        f"➔ Page {Colors.BOLD}{page + 1}/{total_pages}{Colors.RESET}",
-    )
-
-    keyboard = build_pagination_keyboard(session_id, page=page)
-    await callback.message.edit_reply_markup(reply_markup=keyboard)
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("dl:"))
-async def download_callback(callback: types.CallbackQuery):
-    _, session_id, idx_str = callback.data.split(":")
-    session = SEARCH_CACHE.get(session_id)
-
-    if not session:
-        tlog("WARN", f"{format_user(callback.from_user)} clicked a track in expired session [{session_id}]")
-        await callback.answer("⚠️ This search has expired. Please enter the song name again.", show_alert=True)
+    if text.startswith("/"):
         return
 
-    idx = int(idx_str)
-    tracks = session["tracks"]
-    if idx < 0 or idx >= len(tracks):
-        await callback.answer("❌ Track not found.", show_alert=True)
+    # 3. Chat search
+    asyncio.create_task(run_chat_search(chat_id, user, text, source_tag="USER"))
+
+
+async def handle_callback(cb: dict):
+    cb_id = cb["id"]
+    data = cb.get("data") or ""
+    user = cb.get("from")
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    msg_id = msg.get("message_id")
+
+    if data == "noop":
+        await bot.answer_callback_query(cb_id)
         return
 
-    selected_track = tracks[idx]
-    tlog(
-        "USER",
-        f"{format_user(callback.from_user)} selected track #{idx + 1} in session [{Colors.CYAN}{session_id}{Colors.RESET}]",
-    )
-    await callback.answer("⏳ Starting download...")
-    await download_and_send_to_user(
-        callback.message.chat.id,
-        selected_track,
-        user_label=format_user(callback.from_user),
-    )
+    if data.startswith("page:"):
+        _, session_id, page_str = data.split(":")
+        session = SEARCH_CACHE.get(session_id)
+        if not session:
+            tlog("WARN", f"{format_user(user)} tried to flip page on expired session [{session_id}]")
+            await bot.answer_callback_query(
+                cb_id, "⚠️ This search has expired. Please enter the song name again.", show_alert=True
+            )
+            return
+
+        page = int(page_str)
+        total_pages = max(1, (len(session["tracks"]) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+        tlog(
+            "PAGE",
+            f"{format_user(user)} browsing session [{Colors.CYAN}{session_id}{Colors.RESET}] "
+            f"➔ Page {Colors.BOLD}{page + 1}/{total_pages}{Colors.RESET}",
+        )
+        keyboard = build_pagination_keyboard(session_id, page=page)
+        await bot.edit_message_reply_markup(chat_id, msg_id, keyboard)
+        await bot.answer_callback_query(cb_id)
+        return
+
+    if data.startswith("dl:"):
+        _, session_id, idx_str = data.split(":")
+        session = SEARCH_CACHE.get(session_id)
+        if not session:
+            tlog("WARN", f"{format_user(user)} clicked a track in expired session [{session_id}]")
+            await bot.answer_callback_query(
+                cb_id, "⚠️ This search has expired. Please enter the song name again.", show_alert=True
+            )
+            return
+
+        idx = int(idx_str)
+        tracks = session["tracks"]
+        if idx < 0 or idx >= len(tracks):
+            await bot.answer_callback_query(cb_id, "❌ Track not found.", show_alert=True)
+            return
+
+        selected_track = tracks[idx]
+        tlog(
+            "USER",
+            f"{format_user(user)} selected track #{idx + 1} in session [{Colors.CYAN}{session_id}{Colors.RESET}]",
+        )
+        await bot.answer_callback_query(cb_id, "⏳ Starting download...")
+        asyncio.create_task(
+            download_and_send_to_user(chat_id, selected_track, user_label=format_user(user))
+        )
+
+
+async def polling_loop():
+    """Resilient Telegram Long-Polling loop over aiohttp (auto-recovers from transient resets)."""
+    offset: int | None = None
+    while True:
+        try:
+            updates = await bot.get_updates(offset=offset, timeout=25)
+            for upd in updates:
+                offset = upd["update_id"] + 1
+                try:
+                    if "message" in upd:
+                        await handle_message(upd["message"])
+                    elif "callback_query" in upd:
+                        await handle_callback(upd["callback_query"])
+                except Exception as e:
+                    tlog("ERROR", f"Update handler error: {e}")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            tlog("WARN", f"Telegram polling error ({e}). Reconnecting in 3s...")
+            await asyncio.sleep(3)
 
 
 async def main():
+    if not BOT_TOKEN:
+        tlog("ERROR", "BOT_TOKEN environment variable is empty!")
+        sys.exit(1)
+
     init_file_cache()
 
-    # Clean up any leftover temporary files on startup (keep hidden cache/cookies files)
+    # Clean leftover temp downloads (keep hidden .file_cache / .cookies / .ytdlp_cache)
     tmp_root = os.path.join(DOWNLOAD_DIR, ".tmp")
     if os.path.exists(tmp_root):
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -1313,6 +1782,8 @@ async def main():
                 os.remove(p)
         except OSError:
             pass
+
+    await bot.start()
 
     app = web.Application()
     app.router.add_get("/", serve_webapp_html)
@@ -1331,7 +1802,11 @@ async def main():
     tlog("SYSTEM", "Web server and Telegram Long-Polling started. Listening for events...")
 
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    try:
+        await polling_loop()
+    finally:
+        await runner.cleanup()
+        await bot.close()
 
 
 if __name__ == "__main__":
