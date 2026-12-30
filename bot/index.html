@@ -27,6 +27,7 @@
 
             --safe-top: env(safe-area-inset-top, 0px);
             --safe-bottom: env(safe-area-inset-bottom, 0px);
+            --locked-vh: 100lvh;
         }
 
         * {
@@ -53,15 +54,19 @@
         }
 
         /* =========================================
-           AMBIENT LIQUID MESH BACKGROUND
+           AMBIENT LIQUID MESH BACKGROUND (LOCKED HEIGHT)
            ========================================= */
         .ambient-canvas {
             position: fixed;
-            inset: 0;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: var(--locked-vh, 100lvh);
             z-index: 0;
             overflow: hidden;
             pointer-events: none;
             background: #050102;
+            transform: translate3d(0, 0, 0);
         }
 
         .orb {
@@ -102,11 +107,15 @@
         /* Subtle film grain to prevent gradient banding */
         .ambient-noise {
             position: fixed;
-            inset: 0;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: var(--locked-vh, 100lvh);
             z-index: 1;
             pointer-events: none;
             opacity: 0.035;
             background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+            transform: translate3d(0, 0, 0);
         }
 
         @keyframes floatOrb1 {
@@ -181,52 +190,52 @@
             -webkit-text-fill-color: transparent;
         }
 
-        .brand-pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 5px 11px;
-            border-radius: 999px;
-            background: var(--glass-bg);
-            border: 1px solid var(--glass-border);
-            box-shadow: var(--glass-specular);
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 0.04em;
-            text-transform: uppercase;
-            color: rgba(255, 255, 255, 0.85);
-            backdrop-filter: blur(18px);
-            -webkit-backdrop-filter: blur(18px);
-        }
-
-        .brand-dot {
-            width: 7px;
-            height: 7px;
-            border-radius: 50%;
-            background: var(--accent);
-            box-shadow: 0 0 10px var(--accent), 0 0 4px #fff;
-            animation: pulseDot 2.2s ease-in-out infinite;
-        }
-
-        @keyframes pulseDot {
-            0%, 100% { opacity: 1; transform: scale(1); }
-            50% { opacity: 0.55; transform: scale(0.85); }
-        }
-
-        /* Liquid Glass Search Capsule */
+        /* Liquid Glass Search Capsule + Back Button */
         .search-container {
             display: flex;
             align-items: center;
-            gap: 10px;
+            gap: 8px;
+        }
+
+        .search-back-btn {
+            width: 48px;
+            height: 48px;
+            border-radius: 18px;
+            border: 1px solid var(--glass-border);
+            background: linear-gradient(145deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.04) 55%, rgba(255, 35, 68, 0.08) 100%);
+            box-shadow: var(--glass-specular), 0 8px 24px rgba(0, 0, 0, 0.35);
+            backdrop-filter: blur(28px) saturate(190%);
+            -webkit-backdrop-filter: blur(28px) saturate(190%);
+            color: #fff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            flex-shrink: 0;
+            padding: 0;
+            transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.16s, border-color 0.16s;
+        }
+
+        .search-back-btn:active {
+            transform: scale(0.91);
+            background: linear-gradient(145deg, rgba(255, 35, 68, 0.32) 0%, rgba(255, 255, 255, 0.08) 100%);
+            border-color: rgba(255, 80, 105, 0.5);
+        }
+
+        .search-back-btn svg {
+            width: 21px;
+            height: 21px;
+            stroke: #fff;
         }
 
         .search-box {
             flex-grow: 1;
+            min-width: 0;
             display: flex;
             align-items: center;
-            gap: 10px;
+            gap: 9px;
             height: 48px;
-            padding: 0 14px;
+            padding: 0 12px;
             border-radius: 18px;
             background: linear-gradient(145deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.04) 100%);
             border: 1px solid var(--glass-border);
@@ -243,8 +252,8 @@
         }
 
         .search-icon {
-            width: 18px;
-            height: 18px;
+            width: 17px;
+            height: 17px;
             color: rgba(255, 255, 255, 0.55);
             flex-shrink: 0;
             transition: color 0.2s;
@@ -261,6 +270,7 @@
             font-size: 16px;
             font-weight: 500;
             width: 100%;
+            min-width: 0;
             outline: none;
             caret-color: var(--accent);
         }
@@ -292,7 +302,7 @@
 
         .search-btn {
             height: 48px;
-            padding: 0 20px;
+            padding: 0 18px;
             border-radius: 18px;
             border: 1px solid rgba(255, 110, 130, 0.42);
             background: linear-gradient(155deg, #ff2e4c 0%, #c80e2b 100%);
@@ -1111,12 +1121,14 @@
 
         .load-more-trigger { height: 24px; margin-top: 8px; }
 
-        /* Sending feedback pill */
+        /* Sending feedback pill (fixed hidden state) */
         .toast-pill {
             position: fixed;
             top: calc(18px + var(--safe-top));
             left: 50%;
-            transform: translate(-50%, -140%);
+            transform: translate(-50%, calc(-100% - 40px));
+            opacity: 0;
+            visibility: hidden;
             z-index: 300;
             display: flex;
             align-items: center;
@@ -1132,12 +1144,14 @@
             font-weight: 650;
             color: #fff;
             white-space: nowrap;
-            transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+            transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease, visibility 0.25s ease;
             pointer-events: none;
         }
 
         .toast-pill.show {
             transform: translate(-50%, 0);
+            opacity: 1;
+            visibility: visible;
         }
 
         .toast-dot {
@@ -1170,12 +1184,13 @@
         <div class="header">
             <div class="header-top">
                 <h1 class="app-title">Search</h1>
-                <div class="brand-pill">
-                    <span class="brand-dot"></span>
-                    <span>Lossless Bot</span>
-                </div>
             </div>
             <form id="searchForm" class="search-container" onsubmit="event.preventDefault(); triggerSearch();">
+                <button type="button" class="search-back-btn" onclick="handleMainBack()" aria-label="Go back">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="15 18 9 12 15 6"></polyline>
+                    </svg>
+                </button>
                 <div class="search-box">
                     <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
                         <circle cx="11" cy="11" r="7.5"></circle>
@@ -1188,27 +1203,7 @@
             </form>
         </div>
 
-        <div id="statusContainer">
-            <div class="empty-state">
-                <div class="hero-orb-card">
-                    <div class="music-emblem">
-                        <svg viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
-                        </svg>
-                    </div>
-                    <h2 class="empty-title">Find any track instantly</h2>
-                    <p class="empty-desc">Tap a song to send it straight to the bot, or hit the play button to preview before downloading.</p>
-                    <div class="quick-chips">
-                        <button type="button" class="chip" onclick="quickSearch('The Weeknd')">The Weeknd</button>
-                        <button type="button" class="chip" onclick="quickSearch('Playboi Carti')">Playboi Carti</button>
-                        <button type="button" class="chip" onclick="quickSearch('Travis Scott')">Travis Scott</button>
-                        <button type="button" class="chip" onclick="quickSearch('Kanye West')">Kanye West</button>
-                        <button type="button" class="chip" onclick="quickSearch('Lana Del Rey')">Lana Del Rey</button>
-                        <button type="button" class="chip" onclick="quickSearch('Deftones')">Deftones</button>
-                    </div>
-                </div>
-            </div>
-        </div>
+        <div id="statusContainer"></div>
 
         <div id="searchResults" style="display: none;">
             <div id="artistsSection">
@@ -1324,6 +1319,40 @@
             } catch (_) {}
         }
 
+        // --- Lock Background Gradient Height (Prevents jump/squeeze when keyboard opens) ---
+        let lastViewportWidth = window.innerWidth;
+        let lockedViewportHeight = Math.max(
+            window.innerHeight,
+            tg?.viewportStableHeight || 0
+        );
+
+        function updateLockedViewportHeight(force = false) {
+            const currentWidth = window.innerWidth;
+            const currentHeight = Math.max(
+                window.innerHeight,
+                tg?.viewportStableHeight || 0
+            );
+
+            if (force || Math.abs(currentWidth - lastViewportWidth) > 40) {
+                lastViewportWidth = currentWidth;
+                lockedViewportHeight = currentHeight;
+            } else if (currentHeight > lockedViewportHeight) {
+                lockedViewportHeight = currentHeight;
+            }
+
+            document.documentElement.style.setProperty('--locked-vh', `${lockedViewportHeight}px`);
+        }
+
+        updateLockedViewportHeight(true);
+        window.addEventListener('resize', () => updateLockedViewportHeight(false));
+        if (tg?.onEvent) {
+            tg.onEvent('viewportChanged', (event) => {
+                if (event?.isStateStable) {
+                    updateLockedViewportHeight(false);
+                }
+            });
+        }
+
         function haptic(style = 'light') {
             try {
                 tg?.HapticFeedback?.impactOccurred(style);
@@ -1335,6 +1364,33 @@
         let currentTrackIndex = 0;
         const TRACKS_PER_PAGE = 20;
         let pageStack = ['mainPage'];
+        let searchHistory = [];
+
+        const INITIAL_EMPTY_HTML = `
+            <div class="empty-state">
+                <div class="hero-orb-card">
+                    <div class="music-emblem">
+                        <svg viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
+                        </svg>
+                    </div>
+                    <h2 class="empty-title">Find any track instantly</h2>
+                    <p class="empty-desc">Tap a song to send it straight to the bot, or hit the play button to preview before downloading.</p>
+                    <div class="quick-chips">
+                        <button type="button" class="chip" onclick="quickSearch('The Weeknd')">The Weeknd</button>
+                        <button type="button" class="chip" onclick="quickSearch('Playboi Carti')">Playboi Carti</button>
+                        <button type="button" class="chip" onclick="quickSearch('Travis Scott')">Travis Scott</button>
+                        <button type="button" class="chip" onclick="quickSearch('Kanye West')">Kanye West</button>
+                        <button type="button" class="chip" onclick="quickSearch('Lana Del Rey')">Lana Del Rey</button>
+                        <button type="button" class="chip" onclick="quickSearch('Deftones')">Deftones</button>
+                    </div>
+                </div>
+            </div>
+        `;
+
+        // Render initial discover state
+        const statusContainer = document.getElementById('statusContainer');
+        statusContainer.innerHTML = INITIAL_EMPTY_HTML;
 
         // Preview Audio State
         const audio = document.getElementById('previewAudio');
@@ -1432,6 +1488,42 @@
             }
         }
 
+        // Back button next to search input on mainPage
+        function handleMainBack() {
+            haptic('light');
+            hideKeyboard();
+
+            if (searchHistory.length > 1) {
+                searchHistory.pop();
+                const prevQuery = searchHistory[searchHistory.length - 1];
+                searchInput.value = prevQuery;
+                clearBtn.classList.toggle('visible', prevQuery.length > 0);
+                triggerSearch(false);
+                return;
+            }
+
+            const resultsVisible = document.getElementById('searchResults').style.display !== 'none';
+            if (resultsVisible || searchHistory.length === 1) {
+                searchHistory = [];
+                allTracks = [];
+                currentTrackIndex = 0;
+                searchInput.value = '';
+                clearBtn.classList.remove('visible');
+                document.getElementById('searchResults').style.display = 'none';
+                statusContainer.style.display = 'block';
+                statusContainer.innerHTML = INITIAL_EMPTY_HTML;
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+                return;
+            }
+
+            // Already on initial page: go to previous browser page or close Mini App
+            if (window.history.length > 1) {
+                window.history.back();
+            } else if (tg) {
+                tg.close();
+            }
+        }
+
         // --- Quick Search Chips ---
         function quickSearch(term) {
             haptic('light');
@@ -1446,13 +1538,16 @@
         }
 
         // --- Main Search ---
-        async function triggerSearch() {
+        async function triggerSearch(pushHistory = true) {
             hideKeyboard();
             const query = searchInput.value.trim();
             if (!query) return;
 
+            if (pushHistory && searchHistory[searchHistory.length - 1] !== query) {
+                searchHistory.push(query);
+            }
+
             haptic('light');
-            const statusContainer = document.getElementById('statusContainer');
             statusContainer.style.display = 'block';
             statusContainer.innerHTML = renderSkeletons(6);
             document.getElementById('searchResults').style.display = 'none';
@@ -1485,7 +1580,7 @@
         }
 
         function renderSearchResults(tracks, searchQuery) {
-            document.getElementById('statusContainer').style.display = 'none';
+            statusContainer.style.display = 'none';
             document.getElementById('searchResults').style.display = 'block';
 
             const artistsList = document.getElementById('artistsList');
