@@ -1345,11 +1345,79 @@ CORS_HEADERS = {
 }
 
 
+TG_FULLSCREEN_SCRIPT = """<script id="tg-fs-auto">
+(function () {
+  if (window.__tgFsAuto) return;
+  window.__tgFsAuto = true;
+  function enterFullscreen() {
+    var tg = window.Telegram && window.Telegram.WebApp;
+    if (!tg) return;
+    try { tg.ready(); } catch (e) {}
+    try { tg.expand(); } catch (e) {}
+    try {
+      if (!tg.isFullscreen && typeof tg.requestFullscreen === "function") {
+        if (typeof tg.isVersionAtLeast !== "function" || tg.isVersionAtLeast("8.0")) {
+          tg.requestFullscreen();
+        }
+      }
+    } catch (e) {}
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", enterFullscreen, { once: true });
+  } else {
+    enterFullscreen();
+  }
+})();
+</script>"""
+
+NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
+def get_webapp_url() -> str:
+    """Returns WEBAPP_URL with a version query param so Telegram drops stale HTML cache."""
+    base = WEBAPP_URL.strip()
+    html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+    try:
+        ver = int(os.path.getmtime(html_path))
+    except OSError:
+        ver = int(BOT_STARTED_AT)
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}v={ver}"
+
+
+def inject_fullscreen_call(html_text: str) -> str:
+    """Adds only the one-shot Telegram requestFullscreen() call without touching CSS or page layout."""
+    out = html_text
+    if "telegram-web-app.js" not in out:
+        sdk_tag = '<script src="https://telegram.org/js/telegram-web-app.js"></script>'
+        if re.search(r"</head>", out, flags=re.IGNORECASE):
+            out = re.sub(r"</head>", lambda _: f"{sdk_tag}\n</head>", out, count=1, flags=re.IGNORECASE)
+        else:
+            out = f"{sdk_tag}\n{out}"
+    if 'id="tg-fs-auto"' not in out:
+        if re.search(r"</body>", out, flags=re.IGNORECASE):
+            out = re.sub(r"</body>", lambda _: f"{TG_FULLSCREEN_SCRIPT}\n</body>", out, count=1, flags=re.IGNORECASE)
+        else:
+            out = f"{out}\n{TG_FULLSCREEN_SCRIPT}"
+    return out
+
+
 async def serve_webapp_html(request: web.Request):
     tlog("API", f"GET / (serving index.html to IP: {request.remote})")
     html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
     if os.path.exists(html_path):
-        return web.FileResponse(html_path)
+        with open(html_path, "r", encoding="utf-8", errors="replace") as f:
+            page_html = inject_fullscreen_call(f.read())
+        return web.Response(
+            text=page_html,
+            content_type="text/html",
+            charset="utf-8",
+            headers=NO_CACHE_HEADERS,
+        )
     tlog("WARN", "Requested index.html, but the file was not found in the bot directory!")
     return web.Response(text="index.html not found in the bot directory.", status=404)
 
@@ -1764,7 +1832,7 @@ async def start_handler(message: types.Message):
     tlog("USER", f"{format_user(message.from_user)} triggered /start")
     kb = ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🎧 Open Visual Search", web_app=WebAppInfo(url=WEBAPP_URL))]
+            [KeyboardButton(text="🎧 Open Visual Search", web_app=WebAppInfo(url=get_webapp_url()))]
         ],
         resize_keyboard=True,
     )
