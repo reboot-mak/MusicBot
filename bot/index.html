@@ -25,8 +25,9 @@
             --text-secondary: rgba(248, 232, 236, 0.64);
             --text-muted: rgba(248, 232, 236, 0.38);
 
-            --safe-top: env(safe-area-inset-top, 0px);
-            --safe-bottom: env(safe-area-inset-bottom, 0px);
+            /* Telegram Fullscreen + Hardware Safe Area Insets */
+            --safe-top: calc(var(--tg-safe-area-inset-top, env(safe-area-inset-top, 0px)) + var(--tg-content-safe-area-inset-top, 0px));
+            --safe-bottom: calc(var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)) + var(--tg-content-safe-area-inset-bottom, 0px));
             --locked-vh: 100lvh;
         }
 
@@ -165,7 +166,7 @@
             position: sticky;
             top: 0;
             z-index: 100;
-            padding: calc(14px + var(--safe-top)) 16px 14px 16px;
+            padding: calc(20px + var(--safe-top)) 16px 14px 16px;
             background: linear-gradient(180deg, rgba(8, 1, 3, 0.86) 0%, rgba(8, 1, 3, 0.58) 78%, rgba(8, 1, 3, 0) 100%);
             backdrop-filter: blur(26px) saturate(180%);
             -webkit-backdrop-filter: blur(26px) saturate(180%);
@@ -766,7 +767,7 @@
         .hero-section {
             position: relative;
             min-height: 345px;
-            padding: calc(74px + var(--safe-top)) 20px 26px 20px;
+            padding: calc(76px + var(--safe-top)) 20px 26px 20px;
             display: flex;
             flex-direction: column;
             justify-content: flex-end;
@@ -1121,10 +1122,10 @@
 
         .load-more-trigger { height: 24px; margin-top: 8px; }
 
-        /* Sending feedback pill (fixed hidden state) */
+        /* Sending feedback pill */
         .toast-pill {
             position: fixed;
-            top: calc(18px + var(--safe-top));
+            top: calc(16px + var(--safe-top));
             left: 50%;
             transform: translate(-50%, calc(-100% - 40px));
             opacity: 0;
@@ -1312,11 +1313,44 @@
         // --- Safe Telegram WebApp Init ---
         const tg = window.Telegram?.WebApp;
         if (tg) {
+            tg.ready();
             tg.expand();
             try {
                 tg.setHeaderColor('#050102');
                 tg.setBackgroundColor('#050102');
             } catch (_) {}
+        }
+
+        // --- Sync Telegram Fullscreen Safe Area (Clears native "Close" button) ---
+        function updateSafeAreaInsets() {
+            if (!tg) return;
+            const safeTop = tg.safeAreaInset?.top || 0;
+            const contentTop = tg.contentSafeAreaInset?.top || 0;
+            const safeBottom = tg.safeAreaInset?.bottom || 0;
+            const contentBottom = tg.contentSafeAreaInset?.bottom || 0;
+
+            if (safeTop > 0) {
+                const extra = (tg.isFullscreen && contentTop === 0) ? 52 : 0;
+                document.documentElement.style.setProperty('--safe-top', `${safeTop + contentTop + extra}px`);
+            } else if (contentTop > 0 || tg.isFullscreen) {
+                const barHeight = contentTop > 0 ? contentTop : 52;
+                document.documentElement.style.setProperty('--safe-top', `calc(env(safe-area-inset-top, 0px) + ${barHeight}px)`);
+            } else {
+                document.documentElement.style.removeProperty('--safe-top');
+            }
+
+            if (safeBottom > 0 || contentBottom > 0) {
+                document.documentElement.style.setProperty('--safe-bottom', `${safeBottom + contentBottom}px`);
+            } else {
+                document.documentElement.style.removeProperty('--safe-bottom');
+            }
+        }
+
+        updateSafeAreaInsets();
+        if (tg?.onEvent) {
+            tg.onEvent('safeAreaChanged', updateSafeAreaInsets);
+            tg.onEvent('contentSafeAreaChanged', updateSafeAreaInsets);
+            tg.onEvent('fullscreenChanged', updateSafeAreaInsets);
         }
 
         // --- Lock Background Gradient Height (Prevents jump/squeeze when keyboard opens) ---
@@ -1347,6 +1381,7 @@
         window.addEventListener('resize', () => updateLockedViewportHeight(false));
         if (tg?.onEvent) {
             tg.onEvent('viewportChanged', (event) => {
+                updateSafeAreaInsets();
                 if (event?.isStateStable) {
                     updateLockedViewportHeight(false);
                 }
