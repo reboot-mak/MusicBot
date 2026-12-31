@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime
+from difflib import SequenceMatcher
 import html
 import io
 import json
@@ -9,6 +10,7 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 import uuid
 from urllib.parse import quote
 
@@ -828,6 +830,483 @@ def format_duration(seconds) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+CATALOG_CACHE: dict[str, dict] = {}
+CATALOG_CACHE_TTL = 1800  # 30 minutes
+CATALOG_CACHE_MAX = 200
+
+_CYR_TO_LAT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "ґ": "g", "д": "d", "е": "e",
+    "є": "ye", "ё": "e", "ж": "zh", "з": "z", "и": "y", "і": "i", "ї": "yi",
+    "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p",
+    "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "shch", "ь": "", "ъ": "", "ы": "y", "э": "e",
+    "ю": "yu", "я": "ya",
+})
+
+_NOISE_BRACKETS_RE = re.compile(
+    r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|"
+    r"lyrics?|hd|hq|4k|audio|reupload[^\)\]]*|full(?:\s+version|\s+song)?|"
+    r"prod\.?[^\)\]]*|free\s*dl[^\)\]]*|unreleased[^\)\]]*)[\)\]]",
+    flags=re.IGNORECASE,
+)
+
+_FEAT_PAREN_RE = re.compile(
+    r"\s*[\(\[](?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]",
+    flags=re.IGNORECASE,
+)
+_FEAT_TAIL_RE = re.compile(
+    r"\s+(?:feat\.?|ft\.?|featuring)\s+.+$",
+    flags=re.IGNORECASE,
+)
+
+_VARIANT_EXTRACT_RE = re.compile(
+    r"[\(\[]([^\)\]]*(?:slowed|reverb|sped\s*up|speed\s*up|nightcore|instrumental|"
+    r"remix|acoustic|live|8d|bass\s*boosted|karaoke|chopped|pitched)[^\)\]]*)[\)\]]",
+    flags=re.IGNORECASE,
+)
+
+_QUERY_STRIP_VARIANT_RE = re.compile(
+    r"\b(?:slowed|reverb|sped\s*up|speed\s*up|nightcore|instrumental|reupload|"
+    r"official|audio|video|lyrics?|hq|hd|4k|full\s+song|full\s+version|8d|"
+    r"bass\s*boosted|chopped|pitched|unreleased)\b",
+    flags=re.IGNORECASE,
+)
+
+_CATALOG_FAKE_RE = re.compile(
+    r"\b(?:cover|tribute|karaoke|lullaby|lullabies|piano\s+version|piano\s+cover|"
+    r"instrumental|lofi|lo-fi|8-?bit|music\s+box|string\s+quartet|ringtone|"
+    r"in\s+the\s+style\s+of|originally\s+performed|made\s+famous|performs\s+|"
+    r"vitamin\s+string|twinkle\s+twinkle|piano\s+dreamers)\b",
+    flags=re.IGNORECASE,
+)
+
+_CATALOG_VARIANT_RE = re.compile(
+    r"\b(?:remix|sped\s*up|speed\s*up|slowed|reverb|nightcore|live|acoustic|"
+    r"demo|mashup|bootleg|radio\s+edit|club\s+mix|dub\s+mix|extended\s+mix)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_diacritics(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def _norm_text(text: str) -> str:
+    s = _strip_diacritics(text).lower()
+    s = re.sub(r"['’`]", "", s)
+    s = re.sub(r"[&+/\\|•·–—~_.,:;!?\"()\[\]{}<>*=#@$-]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _to_latin(text: str) -> str:
+    return _norm_text(text).translate(_CYR_TO_LAT)
+
+
+def _core_title(title: str) -> str:
+    s = _NOISE_BRACKETS_RE.sub("", title or "")
+    s = _FEAT_PAREN_RE.sub("", s)
+    s = _VARIANT_EXTRACT_RE.sub("", s)
+    s = _FEAT_TAIL_RE.sub("", s)
+    return s.strip()
+
+
+def _clean_catalog_query(text: str) -> str:
+    s = _NOISE_BRACKETS_RE.sub("", text or "")
+    s = _VARIANT_EXTRACT_RE.sub("", s)
+    s = _FEAT_PAREN_RE.sub("", s)
+    s = re.sub(r"[\(\)\[\]\|]+", " ", s)
+    s = _QUERY_STRIP_VARIANT_RE.sub(" ", s)
+    s = re.sub(r"\s*[-–—~]+\s*", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _extract_variant_suffix(raw_title: str) -> str:
+    m = _VARIANT_EXTRACT_RE.search(raw_title or "")
+    if m:
+        label = re.sub(r"\s+", " ", m.group(1)).strip()
+        if label:
+            return f"({label})"
+    return ""
+
+
+def _primary_artist(artist: str) -> str:
+    parts = re.split(r"\s*(?:&|,|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b|\bx\b)\s*", artist or "", flags=re.IGNORECASE)
+    for p in parts:
+        p = p.strip()
+        if p:
+            return p
+    return (artist or "").strip()
+
+
+def _artist_matches(cat_artist: str, text: str) -> float:
+    """Checks whether official artist name appears in a track title, uploader, or search query."""
+    if not cat_artist or not text:
+        return 0.0
+
+    best = 0.0
+    candidates_a = [cat_artist, _primary_artist(cat_artist)]
+    text_norm = _norm_text(text)
+    text_lat = _to_latin(text)
+    if not text_norm:
+        return 0.0
+
+    text_compact = text_norm.replace(" ", "")
+    text_lat_compact = text_lat.replace(" ", "")
+    text_tokens = text_norm.split()
+    text_lat_tokens = text_lat.split()
+
+    for idx, a_raw in enumerate(candidates_a):
+        a_norm = _norm_text(a_raw)
+        a_lat = _to_latin(a_raw)
+        if not a_norm or len(a_norm) < 2:
+            continue
+        penalty = 0.0 if idx == 0 else 0.05
+
+        for a_str, t_str, t_comp, t_toks in (
+            (a_norm, text_norm, text_compact, text_tokens),
+            (a_lat, text_lat, text_lat_compact, text_lat_tokens),
+        ):
+            if not a_str or not t_str:
+                continue
+            if re.search(rf"(?<!\w){re.escape(a_str)}(?!\w)", t_str):
+                best = max(best, 1.0 - penalty)
+                continue
+            a_toks = a_str.split()
+            if len(a_toks) >= 2 and all(tok in t_toks for tok in a_toks):
+                best = max(best, 0.95 - penalty)
+                continue
+            a_comp = a_str.replace(" ", "")
+            if len(a_comp) >= 4 and a_comp in t_comp:
+                best = max(best, 0.92 - penalty)
+                continue
+            # Sliding window fuzzy match for minor typos or transliteration differences
+            n = len(a_toks)
+            if n > 0 and len(t_toks) >= n and len(a_str) >= 4:
+                for i in range(len(t_toks) - n + 1):
+                    win = " ".join(t_toks[i : i + n])
+                    ratio = SequenceMatcher(None, a_str, win).ratio()
+                    if ratio >= 0.84:
+                        best = max(best, ratio - penalty)
+    return best
+
+
+def _title_matches(cat_title: str, raw_title: str, extracted_title: str) -> float:
+    """Strictly verifies whether official track title matches the track's raw or extracted title."""
+    cat_core = _core_title(cat_title)
+    cat_variants = []
+    for t in (cat_title, cat_core):
+        n = _norm_text(t)
+        if n and n not in cat_variants:
+            cat_variants.append(n)
+    if not cat_variants:
+        return 0.0
+
+    cand_texts = []
+    for t in (extracted_title, _core_title(extracted_title), raw_title, _core_title(raw_title)):
+        n = _norm_text(t)
+        if n and n not in cand_texts:
+            cand_texts.append(n)
+    if not cand_texts:
+        return 0.0
+
+    best = 0.0
+    for c_norm in cat_variants:
+        c_lat = _to_latin(c_norm)
+        c_comp = c_norm.replace(" ", "")
+        c_lat_comp = c_lat.replace(" ", "")
+        c_toks = c_norm.split()
+        c_lat_toks = c_lat.split()
+
+        for t_norm in cand_texts:
+            t_lat = _to_latin(t_norm)
+            t_comp = t_norm.replace(" ", "")
+            t_lat_comp = t_lat.replace(" ", "")
+            t_toks = t_norm.split()
+            t_lat_toks = t_lat.split()
+
+            if c_norm == t_norm or c_lat == t_lat:
+                return 1.0
+            if len(c_comp) >= 3 and (c_comp == t_comp or c_lat_comp == t_lat_comp):
+                best = max(best, 0.99)
+                continue
+
+            for c_s, c_c, c_tk, t_s, t_tk in (
+                (c_norm, c_comp, c_toks, t_norm, t_toks),
+                (c_lat, c_lat_comp, c_lat_toks, t_lat, t_lat_toks),
+            ):
+                if re.search(rf"(?<!\w){re.escape(c_s)}(?!\w)", t_s):
+                    best = max(best, 0.96)
+                    continue
+                if len(c_c) >= 3 and re.search(rf"(?<!\w){re.escape(c_c)}(?!\w)", t_s):
+                    best = max(best, 0.95)
+                    continue
+                if len(c_tk) >= 2 and all(tok in t_tk for tok in c_tk):
+                    best = max(best, 0.92)
+                    continue
+                ratio = SequenceMatcher(None, c_s, t_s).ratio()
+                if ratio >= 0.86:
+                    best = max(best, ratio)
+                    continue
+                n = len(c_tk)
+                if n > 0 and len(t_tk) >= n and len(c_s) >= 5:
+                    for i in range(len(t_tk) - n + 1):
+                        win = " ".join(t_tk[i : i + n])
+                        w_ratio = SequenceMatcher(None, c_s, win).ratio()
+                        if w_ratio >= 0.88:
+                            best = max(best, w_ratio)
+    return best
+
+
+def _extract_left_of_separator(raw_title: str) -> str:
+    cleaned = _NOISE_BRACKETS_RE.sub("", raw_title or "").strip()
+    for sep in [" - ", " – ", " — ", " ~ ", " | "]:
+        if sep in cleaned:
+            return cleaned.split(sep, 1)[0].strip()
+    return ""
+
+
+def match_track_to_catalog(
+    raw_title: str,
+    raw_uploader: str,
+    artist: str,
+    title: str,
+    catalog: list[dict],
+    search_query: str = "",
+    duration=None,
+) -> dict | None:
+    """
+    Finds the best verified official track in the iTunes/Deezer catalog.
+    Replaces reuploader nicknames with the true official artist & title even when
+    the uploaded audio is slowed/edited/different duration.
+    """
+    if not catalog:
+        return None
+
+    best_item = None
+    best_score = 0.0
+    left_artist_in_title = _extract_left_of_separator(raw_title)
+    query_wants_variant = bool(_CATALOG_VARIANT_RE.search(search_query or ""))
+    query_wants_fake = bool(_CATALOG_FAKE_RE.search(search_query or ""))
+
+    for cat in catalog:
+        cat_artist = (cat.get("artist") or "").strip()
+        cat_title = (cat.get("title") or "").strip()
+        cat_album = (cat.get("album") or "").strip()
+        if not cat_artist or not cat_title:
+            continue
+
+        title_sim = _title_matches(cat_title, raw_title, title)
+        if title_sim < 0.85:
+            continue
+
+        artist_in_title = _artist_matches(cat_artist, raw_title)
+        artist_in_uploader = _artist_matches(cat_artist, raw_uploader)
+        artist_in_extracted = _artist_matches(cat_artist, artist)
+        artist_in_query = _artist_matches(cat_artist, search_query)
+        artist_direct = max(artist_in_title, artist_in_uploader, artist_in_extracted)
+
+        if artist_direct < 0.80:
+            if artist_in_query < 0.80:
+                continue
+            # If the upload title explicitly names a DIFFERENT artist (not the uploader), don't hijack it
+            if left_artist_in_title:
+                left_is_uploader = _artist_matches(left_artist_in_title, raw_uploader) >= 0.75
+                left_is_cat_title = _title_matches(cat_title, left_artist_in_title, left_artist_in_title) >= 0.85
+                left_is_cat_artist = _artist_matches(cat_artist, left_artist_in_title) >= 0.75
+                if not (left_is_uploader or left_is_cat_title or left_is_cat_artist):
+                    continue
+
+        score = title_sim * 100.0 + artist_direct * 80.0 + artist_in_query * 40.0
+
+        # Prefer exact core title length over bloated remix/subtitled catalog items
+        cat_core_norm = _norm_text(_core_title(cat_title))
+        if cat_core_norm and cat_core_norm == _norm_text(cat_title):
+            score += 12.0
+
+        # Slight preference for iTunes canonical spelling when both catalogs have the same clean track
+        if cat.get("source") == "iTunes":
+            score += 5.0
+
+        # Strongly penalize covers / tributes / lullabies / karaoke / instrumental covers in catalog
+        meta_blob = f"{cat_title} {cat_album} {cat_artist}"
+        if _CATALOG_FAKE_RE.search(meta_blob) and not query_wants_fake:
+            score -= 90.0
+
+        # Prefer original studio release over catalog remixes / sped-up / live releases
+        if _CATALOG_VARIANT_RE.search(cat_title) and not query_wants_variant:
+            score -= 30.0
+
+        # Soft tie-breaker on duration (NEVER rejects slowed/edited reuploads!)
+        cat_dur = cat.get("duration")
+        if duration and cat_dur:
+            try:
+                if abs(int(duration) - int(cat_dur)) <= 10:
+                    score += 10.0
+            except (TypeError, ValueError):
+                pass
+
+        if score > best_score:
+            best_score = score
+            best_item = cat
+
+    if best_item and best_score >= 110.0:
+        return best_item
+    return None
+
+
+def _prune_catalog_cache():
+    now = time.time()
+    expired = [k for k, v in CATALOG_CACHE.items() if now - v["ts"] > CATALOG_CACHE_TTL]
+    for k in expired:
+        CATALOG_CACHE.pop(k, None)
+    if len(CATALOG_CACHE) > CATALOG_CACHE_MAX:
+        oldest = sorted(CATALOG_CACHE.items(), key=lambda kv: kv[1]["ts"])[: len(CATALOG_CACHE) - CATALOG_CACHE_MAX]
+        for k, _ in oldest:
+            CATALOG_CACHE.pop(k, None)
+
+
+async def fetch_official_catalog(term: str, limit: int = 20) -> list[dict]:
+    """
+    Fetches official song catalog entries from iTunes + Deezer in parallel.
+    Deezer complements iTunes because Apple's public search API omits explicit tracks
+    (e.g. TV Girl - Not Allowed, Lil Peep - Star Shopping).
+    """
+    clean_term = _clean_catalog_query(term) or (term or "").strip()
+    if not clean_term:
+        return []
+
+    cache_key = f"{_norm_text(clean_term)}:{limit}"
+    _prune_catalog_cache()
+    cached = CATALOG_CACHE.get(cache_key)
+    if cached:
+        return cached["items"]
+
+    it_url = f"https://itunes.apple.com/search?term={quote(clean_term)}&media=music&entity=song&limit={limit}"
+    dz_url = f"https://api.deezer.com/search?q={quote(clean_term)}&limit={min(limit, 20)}"
+
+    items: list[dict] = []
+    timeout = aiohttp.ClientTimeout(total=4.5)
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    async def _get_itunes(session: aiohttp.ClientSession) -> list[dict]:
+        out = []
+        try:
+            async with session.get(it_url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    for item in data.get("results") or []:
+                        a = (item.get("artistName") or "").strip()
+                        t = (item.get("trackName") or "").strip()
+                        if not a or not t:
+                            continue
+                        artwork = item.get("artworkUrl100", "")
+                        cover = artwork.replace("100x100bb", "300x300bb") if artwork else ""
+                        dur_ms = item.get("trackTimeMillis")
+                        out.append({
+                            "artist": a,
+                            "title": t,
+                            "album": (item.get("collectionName") or "").strip(),
+                            "duration": round(dur_ms / 1000) if dur_ms else None,
+                            "cover_url": cover,
+                            "source": "iTunes",
+                        })
+        except Exception as e:
+            tlog("WARN", f"iTunes catalog lookup failed: {e}")
+        return out
+
+    async def _get_deezer(session: aiohttp.ClientSession) -> list[dict]:
+        out = []
+        try:
+            async with session.get(dz_url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    for item in data.get("data") or []:
+                        a = ((item.get("artist") or {}).get("name") or "").strip()
+                        t = (item.get("title") or "").strip()
+                        if not a or not t:
+                            continue
+                        album_obj = item.get("album") or {}
+                        cover = album_obj.get("cover_medium") or album_obj.get("cover_big") or ""
+                        out.append({
+                            "artist": a,
+                            "title": t,
+                            "album": (album_obj.get("title") or "").strip(),
+                            "duration": item.get("duration"),
+                            "cover_url": cover,
+                            "source": "Deezer",
+                        })
+        except Exception as e:
+            tlog("WARN", f"Deezer catalog lookup failed: {e}")
+        return out
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            it_res, dz_res = await asyncio.gather(_get_itunes(session), _get_deezer(session))
+            items.extend(it_res)
+            items.extend(dz_res)
+    except Exception as e:
+        tlog("WARN", f"Official catalog lookup failed: {e}")
+
+    if items:
+        CATALOG_CACHE[cache_key] = {"ts": time.time(), "items": items}
+    return items
+
+
+def enrich_tracks_with_catalog(tracks: list[dict], catalog: list[dict], search_query: str = "") -> list[dict]:
+    """
+    Normalizes search results using verified official iTunes/Deezer metadata so reuploaders'
+    nicknames are replaced by the true official artist and track title right in search lists.
+    """
+    if not tracks:
+        return tracks
+
+    matched_count = 0
+    for tr in tracks:
+        tr["search_query"] = search_query
+        if not catalog:
+            continue
+        raw_title = tr.get("raw_title") or tr.get("title") or ""
+        raw_uploader = tr.get("raw_uploader") or tr.get("artist") or ""
+        hit = match_track_to_catalog(
+            raw_title=raw_title,
+            raw_uploader=raw_uploader,
+            artist=tr.get("artist") or "",
+            title=tr.get("title") or "",
+            catalog=catalog,
+            search_query=search_query,
+            duration=tr.get("duration"),
+        )
+        if not hit:
+            continue
+
+        matched_count += 1
+        off_artist = hit["artist"]
+        off_title = hit["title"]
+        variant_suffix = _extract_variant_suffix(raw_title)
+        display_title = (
+            f"{off_title} {variant_suffix}"
+            if (variant_suffix and variant_suffix.lower().strip("()") not in off_title.lower())
+            else off_title
+        )
+
+        tr["artist"] = off_artist
+        tr["title"] = display_title
+        tr["official_artist"] = off_artist
+        tr["official_title"] = off_title
+        tr["official_album"] = hit.get("album") or ""
+        tr["official_cover"] = hit.get("cover_url") or ""
+        tr["official_source"] = hit.get("source") or "iTunes"
+        if hit.get("cover_url"):
+            tr["thumbnail"] = hit["cover_url"]
+
+    if matched_count:
+        tlog("META", f"Verified {Colors.GREEN}{matched_count}/{len(tracks)}{Colors.RESET} search tracks against official catalog (iTunes/Deezer)")
+    return tracks
+
+
 def extract_artist_and_title(info: dict, fallback_query: str = "") -> tuple[str, str]:
     """Separates artist and track title, stripping noise like (Official Audio)."""
     raw_title = (info.get("title") or fallback_query or "Unknown Track").strip()
@@ -841,18 +1320,12 @@ def extract_artist_and_title(info: dict, fallback_query: str = "") -> tuple[str,
     raw_track = (info.get("track") or "").strip()
 
     raw_artist = re.sub(r"\s*-\s*Topic$", "", raw_artist, flags=re.IGNORECASE).strip()
-
-    clean_title = re.sub(
-        r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video)|lyrics?|hd|hq|4k|prod\.?[^\)\]]*)[\)\]]",
-        "",
-        raw_title,
-        flags=re.IGNORECASE,
-    ).strip()
+    clean_title = _NOISE_BRACKETS_RE.sub("", raw_title).strip()
 
     if raw_track and info.get("artist"):
         return raw_artist, raw_track
 
-    for sep in [" - ", " – ", " — ", " ~ "]:
+    for sep in [" - ", " – ", " — ", " ~ ", " | "]:
         if sep in clean_title:
             parts = clean_title.split(sep, 1)
             artist_part, title_part = parts[0].strip(), parts[1].strip()
@@ -862,33 +1335,64 @@ def extract_artist_and_title(info: dict, fallback_query: str = "") -> tuple[str,
     return raw_artist, clean_title
 
 
-async def fetch_itunes_metadata(artist: str, title: str, fallback_query: str = "") -> dict:
-    """Fetches official metadata (Artist, Title, Album, and Cover Art) from the iTunes API."""
-    search_term = f"{artist} {title}".strip() if artist != "Unknown Artist" else (fallback_query or title)
-    url = f"https://itunes.apple.com/search?term={quote(search_term)}&entity=song&limit=1"
+async def fetch_itunes_metadata(
+    artist: str,
+    title: str,
+    fallback_query: str = "",
+    raw_title: str = "",
+    raw_uploader: str = "",
+    duration=None,
+) -> dict:
+    """
+    Verifies whether the track exists in official catalogs (iTunes + Deezer) and returns
+    the true official Artist, Title, Album, and Cover Art — stripping reuploader nicknames
+    regardless of audio variation or duration.
+    """
+    candidate_terms: list[str] = []
+    for candidate in (
+        _clean_catalog_query(raw_title) if raw_title else "",
+        _clean_catalog_query(fallback_query) if fallback_query else "",
+        _clean_catalog_query(f"{artist} {title}") if (artist and artist != "Unknown Artist") else "",
+        _clean_catalog_query(title),
+    ):
+        c_norm = _norm_text(candidate)
+        if candidate and c_norm and not any(_norm_text(x) == c_norm for x in candidate_terms):
+            candidate_terms.append(candidate)
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    results = data.get("results") or []
-                    if results:
-                        item = results[0]
-                        artwork = item.get("artworkUrl100", "")
-                        cover_url = artwork.replace("100x100bb", "300x300bb") if artwork else ""
-                        return {
-                            "found": True,
-                            "artist": item.get("artistName") or artist,
-                            "title": item.get("trackName") or title,
-                            "album": item.get("collectionName") or "",
-                            "cover_url": cover_url,
-                        }
-    except Exception as e:
-        tlog("WARN", f"iTunes API lookup failed: {e}")
+    all_catalog: list[dict] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    effective_raw_title = raw_title or title
+    effective_uploader = raw_uploader or artist
+    effective_query = fallback_query or (f"{artist} {title}" if artist != "Unknown Artist" else title)
 
-    return {"found": False, "artist": artist, "title": title, "album": "", "cover_url": ""}
+    for term in candidate_terms[:3]:
+        batch = await fetch_official_catalog(term, limit=20)
+        for item in batch:
+            key = (_norm_text(item["artist"]), _norm_text(item["title"]), item.get("source") or "")
+            if key not in seen_keys:
+                seen_keys.add(key)
+                all_catalog.append(item)
+
+        hit = match_track_to_catalog(
+            raw_title=effective_raw_title,
+            raw_uploader=effective_uploader,
+            artist=artist,
+            title=title,
+            catalog=all_catalog,
+            search_query=effective_query,
+            duration=duration,
+        )
+        if hit:
+            return {
+                "found": True,
+                "artist": hit["artist"],
+                "title": hit["title"],
+                "album": hit.get("album") or "",
+                "cover_url": hit.get("cover_url") or "",
+                "source": hit.get("source") or "iTunes",
+            }
+
+    return {"found": False, "artist": artist, "title": title, "album": "", "cover_url": "", "source": ""}
 
 
 async def download_image_bytes(url: str) -> bytes | None:
@@ -1035,6 +1539,13 @@ def find_candidate_tracks_sync(query: str) -> list[dict]:
 
                     seen_urls.add(url)
                     artist, title = extract_artist_and_title(entry, query)
+                    raw_uploader = (
+                        entry.get("artist")
+                        or entry.get("creator")
+                        or entry.get("uploader")
+                        or entry.get("channel")
+                        or ""
+                    ).strip()
                     thumbnail = entry.get("thumbnail")
                     if not thumbnail and entry.get("thumbnails"):
                         thumbnail = entry["thumbnails"][-1].get("url")
@@ -1043,6 +1554,8 @@ def find_candidate_tracks_sync(query: str) -> list[dict]:
                         "url": url,
                         "artist": artist,
                         "title": title,
+                        "raw_title": (entry.get("title") or "").strip(),
+                        "raw_uploader": raw_uploader,
                         "duration": duration,
                         "duration_str": format_duration(duration),
                         "thumbnail": thumbnail or "",
@@ -1107,6 +1620,13 @@ def search_tracks_sync(query: str) -> list[dict]:
 
                     seen_urls.add(url)
                     artist, title = extract_artist_and_title(entry, query)
+                    raw_uploader = (
+                        entry.get("artist")
+                        or entry.get("creator")
+                        or entry.get("uploader")
+                        or entry.get("channel")
+                        or ""
+                    ).strip()
 
                     thumbnail = entry.get("thumbnail")
                     if not thumbnail and entry.get("thumbnails"):
@@ -1116,6 +1636,8 @@ def search_tracks_sync(query: str) -> list[dict]:
                         "url": url,
                         "artist": artist,
                         "title": title,
+                        "raw_title": (entry.get("title") or "").strip(),
+                        "raw_uploader": raw_uploader,
                         "duration": duration,
                         "duration_str": format_duration(duration),
                         "thumbnail": thumbnail or "",
@@ -1169,6 +1691,13 @@ def download_raw_audio_sync(url: str) -> dict:
             raise FileNotFoundError("File not found on disk after yt-dlp finished.")
 
         artist, title = extract_artist_and_title(info)
+        raw_uploader = (
+            info.get("artist")
+            or info.get("creator")
+            or info.get("uploader")
+            or info.get("channel")
+            or ""
+        ).strip()
         thumbnail = info.get("thumbnail") or ""
         if not thumbnail and info.get("thumbnails"):
             thumbnail = info["thumbnails"][-1].get("url") or ""
@@ -1177,6 +1706,8 @@ def download_raw_audio_sync(url: str) -> dict:
             "filepath": filepath,
             "artist": artist,
             "title": title,
+            "raw_title": (info.get("title") or "").strip(),
+            "raw_uploader": raw_uploader,
             "duration": info.get("duration"),
             "ext": info.get("ext") or "m4a",
             "abr": info.get("abr"),
@@ -1270,27 +1801,67 @@ async def download_and_send_to_user(chat_id: int, track_data: dict, user_label: 
 
         artist = init_artist if init_artist != "Unknown Artist" else (used_candidate.get("artist") or raw_result["artist"])
         title = init_title if init_title != "Unknown Track" else (used_candidate.get("title") or raw_result["title"])
+        raw_title = (
+            track_data.get("raw_title")
+            or used_candidate.get("raw_title")
+            or raw_result.get("raw_title")
+            or title
+        )
+        raw_uploader = (
+            track_data.get("raw_uploader")
+            or used_candidate.get("raw_uploader")
+            or raw_result.get("raw_uploader")
+            or artist
+        )
+        meta_query = track_data.get("search_query") or query_str
+        duration_hint = raw_result.get("duration") or used_candidate.get("duration") or track_data.get("duration")
 
-        # Fetch official metadata and cover art from iTunes
-        itunes_meta = await fetch_itunes_metadata(artist, title, query_str)
-        if itunes_meta.get("artist") and itunes_meta["artist"] != "Unknown Artist":
+        # Always substitute verified official Artist & Title (iTunes/Deezer) into the sent track,
+        # even when the audio is a reupload or variation (slowed/edited/etc.)
+        if track_data.get("official_artist") and track_data.get("official_title"):
+            itunes_meta = {
+                "found": True,
+                "artist": track_data["official_artist"],
+                "title": track_data["official_title"],
+                "album": track_data.get("official_album") or "",
+                "cover_url": track_data.get("official_cover") or "",
+                "source": track_data.get("official_source") or "iTunes",
+            }
+        else:
+            itunes_meta = await fetch_itunes_metadata(
+                artist,
+                title,
+                fallback_query=meta_query,
+                raw_title=raw_title,
+                raw_uploader=raw_uploader,
+                duration=duration_hint,
+            )
+
+        if itunes_meta.get("found"):
             artist = itunes_meta["artist"]
-        if itunes_meta.get("title") and itunes_meta["title"] != "Unknown Track":
             title = itunes_meta["title"]
         album = itunes_meta.get("album") or ""
 
-        cover_url = (
-            track_data.get("thumbnail")
-            or itunes_meta.get("cover_url")
-            or used_candidate.get("thumbnail")
-            or raw_result.get("thumbnail")
-        )
+        # Prefer official catalog artwork when verified (avoids random reuploader avatars);
+        # preserve official Mini App iTunes thumbnail if already supplied
+        td_thumb = track_data.get("thumbnail") or ""
+        td_is_official_thumb = any(dom in td_thumb for dom in ("mzstatic.com", "dzcdn.net", "scdn.co"))
+        if itunes_meta.get("found") and itunes_meta.get("cover_url") and not td_is_official_thumb:
+            cover_url = itunes_meta["cover_url"]
+        else:
+            cover_url = (
+                td_thumb
+                or itunes_meta.get("cover_url")
+                or used_candidate.get("thumbnail")
+                or raw_result.get("thumbnail")
+            )
         cover_bytes = await download_image_bytes(cover_url)
         cover_kb = f"{len(cover_bytes) / 1024:.1f} KB" if cover_bytes else "none"
+        meta_src = f" [{itunes_meta.get('source')}]" if itunes_meta.get("found") else ""
 
         tlog(
             "META",
-            f"Metadata: Artist=\"{Colors.BOLD}{artist}{Colors.RESET}\", "
+            f"Metadata{meta_src}: Artist=\"{Colors.BOLD}{artist}{Colors.RESET}\", "
             f"Title=\"{Colors.BOLD}{title}{Colors.RESET}\", "
             f"Album=\"{album or '—'}\" │ Cover: {Colors.CYAN}{cover_kb}{Colors.RESET}",
         )
@@ -1432,7 +2003,11 @@ async def api_search(request: web.Request):
     if not query:
         return web.json_response({"ok": False, "error": "Empty query"}, status=400, headers=CORS_HEADERS)
 
-    tracks = await asyncio.to_thread(search_tracks_sync, query)
+    tracks, catalog = await asyncio.gather(
+        asyncio.to_thread(search_tracks_sync, query),
+        fetch_official_catalog(query, limit=25),
+    )
+    tracks = enrich_tracks_with_catalog(tracks, catalog, search_query=query)
     return web.json_response({"ok": True, "results": tracks}, headers=CORS_HEADERS)
 
 
@@ -1791,11 +2366,16 @@ async def run_chat_search(message: types.Message, query: str, source_tag: str = 
     cleanup_cache()
     status_msg = await message.answer(f"🔎 Searching: {query}...")
 
-    tracks = await asyncio.to_thread(search_tracks_sync, query)
+    tracks, catalog = await asyncio.gather(
+        asyncio.to_thread(search_tracks_sync, query),
+        fetch_official_catalog(query, limit=25),
+    )
     if not tracks:
         tlog("WARN", f"No results found for query \"{query}\".")
         await status_msg.edit_text("❌ Nothing found. Try a different query.")
         return
+
+    tracks = enrich_tracks_with_catalog(tracks, catalog, search_query=query)
 
     session_id = uuid.uuid4().hex[:8]
     SEARCH_CACHE[session_id] = {
