@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime
 from difflib import SequenceMatcher
+import hashlib
+import hmac
 import html
 import io
 import json
@@ -12,7 +14,7 @@ import sys
 import time
 import unicodedata
 import uuid
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote
 
 import aiohttp
 from aiohttp import web
@@ -1948,8 +1950,58 @@ NO_CACHE_HEADERS = {
 }
 
 
-def get_webapp_url() -> str:
-    """Returns WEBAPP_URL with a version query param so Telegram drops stale HTML cache."""
+_DOWNLOAD_SEMAPHORE: asyncio.Semaphore | None = None
+
+
+def get_download_semaphore() -> asyncio.Semaphore:
+    global _DOWNLOAD_SEMAPHORE
+    if _DOWNLOAD_SEMAPHORE is None:
+        _DOWNLOAD_SEMAPHORE = asyncio.Semaphore(2)
+    return _DOWNLOAD_SEMAPHORE
+
+
+async def queued_download_and_send(chat_id: int, track_data: dict, user_label: str = ""):
+    async with get_download_semaphore():
+        await download_and_send_to_user(chat_id, track_data, user_label=user_label)
+
+
+def make_webapp_sig(user_id: int) -> str:
+    secret = (BOT_TOKEN or "tg-music-bot-webapp").encode("utf-8")
+    return hmac.new(secret, f"tg_webapp:{int(user_id)}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
+def verify_webapp_sig(user_id: int, sig: str) -> bool:
+    if not sig:
+        return False
+    return hmac.compare_digest(make_webapp_sig(int(user_id)), str(sig).strip())
+
+
+def verify_telegram_init_data(init_data: str) -> int | None:
+    """Validates Telegram Mini App initData HMAC-SHA256 and returns verified user_id or None."""
+    if not init_data or not BOT_TOKEN:
+        return None
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop("hash", "")
+        if not received_hash:
+            return None
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+        computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(computed_hash, received_hash):
+            return None
+        user_json = pairs.get("user")
+        if not user_json:
+            return None
+        user_obj = json.loads(user_json)
+        uid = user_obj.get("id")
+        return int(uid) if uid else None
+    except Exception:
+        return None
+
+
+def get_webapp_url(user_id: int | None = None) -> str:
+    """Returns WEBAPP_URL with version cache-buster and optional signed user params for non-closing downloads."""
     base = WEBAPP_URL.strip()
     html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
     try:
@@ -1957,7 +2009,10 @@ def get_webapp_url() -> str:
     except OSError:
         ver = int(BOT_STARTED_AT)
     sep = "&" if "?" in base else "?"
-    return f"{base}{sep}v={ver}"
+    url = f"{base}{sep}v={ver}"
+    if user_id is not None:
+        url = f"{url}&u={int(user_id)}&s={make_webapp_sig(int(user_id))}"
+    return url
 
 
 def inject_fullscreen_call(html_text: str) -> str:
@@ -2018,24 +2073,39 @@ async def api_download(request: web.Request):
         return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400, headers=CORS_HEADERS)
 
     user_id = data.get("user_id")
+    sig = data.get("sig", "")
+    init_data = data.get("init_data", "")
     track = data.get("track")
-    tlog("API", f"POST /api/download for user_id={user_id}")
 
-    if not user_id or not track:
+    verified_uid: int | None = None
+    if user_id and sig:
+        try:
+            uid_candidate = int(user_id)
+            if verify_webapp_sig(uid_candidate, sig):
+                verified_uid = uid_candidate
+        except (TypeError, ValueError):
+            verified_uid = None
+
+    if verified_uid is None and init_data:
+        verified_uid = verify_telegram_init_data(init_data)
+
+    tlog("API", f"POST /api/download for user_id={verified_uid or user_id}")
+
+    if not verified_uid or not isinstance(track, dict):
         return web.json_response(
-            {"ok": False, "error": "user_id and track object are required"},
-            status=400,
+            {"ok": False, "error": "Unauthorized or invalid track payload. Send /start to refresh Mini App."},
+            status=401 if not verified_uid else 400,
             headers=CORS_HEADERS,
         )
 
-    uid = int(user_id)
+    uid = verified_uid
     touch_user(None, uid)
     if is_user_banned(uid):
         return web.json_response({"ok": False, "error": "Restricted"}, status=403, headers=CORS_HEADERS)
     if is_maintenance_mode() and not is_admin(uid):
         return web.json_response({"ok": False, "error": "Bot is under maintenance"}, status=503, headers=CORS_HEADERS)
 
-    asyncio.create_task(download_and_send_to_user(uid, track, user_label="[via Mini App API]"))
+    asyncio.create_task(queued_download_and_send(uid, track, user_label="[via Mini App API]"))
     return web.json_response({"ok": True, "message": "Download started!"}, headers=CORS_HEADERS)
 
 
@@ -2412,7 +2482,7 @@ async def start_handler(message: types.Message):
     tlog("USER", f"{format_user(message.from_user)} triggered /start")
     kb = ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🎧 Open Visual Search", web_app=WebAppInfo(url=get_webapp_url()))]
+            [KeyboardButton(text="🎧 Open Visual Search", web_app=WebAppInfo(url=get_webapp_url(uid)))]
         ],
         resize_keyboard=True,
     )

@@ -728,6 +728,29 @@
             flex-shrink: 0;
         }
 
+        .item-card.is-sent {
+            border-color: rgba(255, 69, 96, 0.36);
+        }
+
+        .sent-badge {
+            width: 22px;
+            height: 22px;
+            border-radius: 50%;
+            background: rgba(255, 35, 68, 0.22);
+            border: 1px solid rgba(255, 95, 118, 0.55);
+            color: #ff6b81;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+
+        .sent-badge svg {
+            width: 13px;
+            height: 13px;
+            stroke: currentColor;
+        }
+
         /* =========================================
            APPLE MUSIC IMMERSIVE HERO (ARTIST & ALBUM)
            ========================================= */
@@ -1316,9 +1339,60 @@
             tg.ready();
             tg.expand();
             try {
+                if (!tg.isFullscreen && typeof tg.requestFullscreen === 'function') {
+                    if (typeof tg.isVersionAtLeast !== 'function' || tg.isVersionAtLeast('8.0')) {
+                        tg.requestFullscreen();
+                    }
+                }
+            } catch (_) {}
+            try {
                 tg.setHeaderColor('#050102');
                 tg.setBackgroundColor('#050102');
             } catch (_) {}
+        }
+
+        // --- Persistent Auth (signed user_id from bot button or Telegram initData) ---
+        const AUTH_STORAGE_KEY = 'tg_music_miniapp_auth_v1';
+        const STATE_STORAGE_KEY = 'tg_music_miniapp_state_v1';
+        const SENT_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+        (function captureUrlAuth() {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const u = params.get('u');
+                const s = params.get('s');
+                if (u && s) {
+                    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ user_id: String(u), sig: String(s) }));
+                }
+            } catch (_) {}
+        })();
+
+        function getDownloadAuth() {
+            let user_id = null;
+            let sig = '';
+            try {
+                const params = new URLSearchParams(window.location.search);
+                if (params.get('u') && params.get('s')) {
+                    user_id = params.get('u');
+                    sig = params.get('s');
+                }
+            } catch (_) {}
+
+            if (!user_id || !sig) {
+                try {
+                    const saved = JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY) || 'null');
+                    if (saved?.user_id && saved?.sig) {
+                        user_id = saved.user_id;
+                        sig = saved.sig;
+                    }
+                } catch (_) {}
+            }
+
+            const init_data = tg?.initData || '';
+            if (!user_id && tg?.initDataUnsafe?.user?.id) {
+                user_id = String(tg.initDataUnsafe.user.id);
+            }
+            return { user_id, sig, init_data };
         }
 
         // --- Sync Telegram Fullscreen Safe Area (Clears native "Close" button) ---
@@ -1400,6 +1474,41 @@
         const TRACKS_PER_PAGE = 20;
         let pageStack = ['mainPage'];
         let searchHistory = [];
+        let currentQuery = '';
+        let currentArtist = null; // { id, name, img }
+        let currentAlbum = null;  // { id, name, img, artist, year }
+        let pageScroll = { mainPage: 0, artistPage: 0, albumPage: 0 };
+        let sentTrackKeys = new Set();
+        let isRestoringState = false;
+        const inFlightTracks = new Set();
+        let toastTimer = null;
+
+        function getTrackKey(artistName, trackName) {
+            return `${String(artistName || '').trim().toLowerCase()}::${String(trackName || '').trim().toLowerCase()}`;
+        }
+
+        function getActivePageId() {
+            return pageStack[pageStack.length - 1] || 'mainPage';
+        }
+
+        function saveAppState() {
+            if (isRestoringState) return;
+            try {
+                const activeId = getActivePageId();
+                pageScroll[activeId] = window.scrollY || 0;
+                const payload = {
+                    currentQuery,
+                    searchHistory: searchHistory.slice(-15),
+                    pageStack: pageStack.slice(),
+                    currentArtist,
+                    currentAlbum,
+                    pageScroll,
+                    sentTrackKeys: Array.from(sentTrackKeys).slice(-60),
+                    savedAt: Date.now(),
+                };
+                localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(payload));
+            } catch (_) {}
+        }
 
         const INITIAL_EMPTY_HTML = `
             <div class="empty-state">
@@ -1434,6 +1543,7 @@
         const PLAY_SVG = '<svg viewBox="0 0 24 24"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l10.86-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14z"/></svg>';
         const PAUSE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.5" height="15" rx="1.5"/><rect x="13.5" y="4.5" width="4.5" height="15" rx="1.5"/></svg>';
         const CHEVRON_SVG = '<svg class="send-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
+        const CHECK_BADGE_HTML = '<span class="sent-badge" aria-label="Sent"><svg viewBox="0 0 24 24" fill="none" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg></span>';
 
         // --- Utilities ---
         function escapeHtml(str = '') {
@@ -1474,8 +1584,18 @@
             }
         }
 
+        let scrollSaveTimer = null;
         window.addEventListener('touchmove', hideKeyboard, { passive: true });
-        window.addEventListener('scroll', hideKeyboard, { passive: true });
+        window.addEventListener('scroll', () => {
+            hideKeyboard();
+            if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+            scrollSaveTimer = setTimeout(saveAppState, 250);
+        }, { passive: true });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') saveAppState();
+        });
+        window.addEventListener('pagehide', saveAppState);
 
         searchInput.addEventListener('input', () => {
             clearBtn.classList.toggle('visible', searchInput.value.length > 0);
@@ -1502,24 +1622,35 @@
             tg.BackButton.onClick(() => goBack());
         }
 
-        function switchPage(id, pushToStack = true) {
+        function switchPage(id, pushToStack = true, options = {}) {
+            const { restoreScrollY = null } = options;
+            const prevActive = document.querySelector('.page.active');
+            if (prevActive && prevActive.id && prevActive.id !== id) {
+                pageScroll[prevActive.id] = window.scrollY || 0;
+            }
             if (pushToStack && pageStack[pageStack.length - 1] !== id) {
                 pageStack.push(id);
             }
             document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
             document.getElementById(id).classList.add('active');
-            window.scrollTo({ top: 0, behavior: 'instant' });
+            const targetScroll = restoreScrollY !== null ? restoreScrollY : 0;
+            window.scrollTo({ top: targetScroll, behavior: 'instant' });
             updateTelegramBackButton();
+            saveAppState();
         }
 
         function goBack() {
             haptic('light');
             if (pageStack.length > 1) {
-                pageStack.pop();
+                const leaving = pageStack.pop();
+                if (leaving === 'albumPage') currentAlbum = null;
+                if (leaving === 'artistPage') currentArtist = null;
                 const prev = pageStack[pageStack.length - 1];
-                switchPage(prev, false);
+                switchPage(prev, false, { restoreScrollY: pageScroll[prev] || 0 });
             } else {
-                switchPage('mainPage', false);
+                currentArtist = null;
+                currentAlbum = null;
+                switchPage('mainPage', false, { restoreScrollY: pageScroll.mainPage || 0 });
             }
         }
 
@@ -1540,6 +1671,10 @@
             const resultsVisible = document.getElementById('searchResults').style.display !== 'none';
             if (resultsVisible || searchHistory.length === 1) {
                 searchHistory = [];
+                currentQuery = '';
+                currentArtist = null;
+                currentAlbum = null;
+                pageScroll = { mainPage: 0, artistPage: 0, albumPage: 0 };
                 allTracks = [];
                 currentTrackIndex = 0;
                 searchInput.value = '';
@@ -1548,6 +1683,7 @@
                 statusContainer.style.display = 'block';
                 statusContainer.innerHTML = INITIAL_EMPTY_HTML;
                 window.scrollTo({ top: 0, behavior: 'smooth' });
+                saveAppState();
                 return;
             }
 
@@ -1573,16 +1709,19 @@
         }
 
         // --- Main Search ---
-        async function triggerSearch(pushHistory = true) {
-            hideKeyboard();
+        async function triggerSearch(pushHistory = true, options = {}) {
+            const { silentHaptic = false, background = false, restoreScrollY = null } = options;
+            if (!background) hideKeyboard();
             const query = searchInput.value.trim();
             if (!query) return;
 
+            currentQuery = query;
             if (pushHistory && searchHistory[searchHistory.length - 1] !== query) {
                 searchHistory.push(query);
             }
+            if (!background) saveAppState();
 
-            haptic('light');
+            if (!silentHaptic && !background) haptic('light');
             statusContainer.style.display = 'block';
             statusContainer.innerHTML = renderSkeletons(6);
             document.getElementById('searchResults').style.display = 'none';
@@ -1603,6 +1742,9 @@
                 }
 
                 renderSearchResults(data.results, query);
+                if (restoreScrollY !== null && !background && getActivePageId() === 'mainPage') {
+                    requestAnimationFrame(() => window.scrollTo({ top: restoreScrollY, behavior: 'instant' }));
+                }
             } catch (err) {
                 statusContainer.innerHTML = `
                     <div class="empty-state">
@@ -1680,14 +1822,20 @@
             const el = document.createElement('div');
             el.className = 'item-card';
             if (t.trackId) el.dataset.trackId = String(t.trackId);
+            const trackKey = getTrackKey(t.artistName, t.trackName);
+            el.dataset.trackKey = trackKey;
 
             const coverUrl = getArtwork(t.artworkUrl100, 200);
             const isExplicit = t.trackExplicitness === 'explicit';
             const duration = formatDuration(t.trackTimeMillis);
             const isCurrentlyPlaying = currentPreviewTrack && currentPreviewTrack.trackId === t.trackId && !audio.paused;
+            const isAlreadySent = sentTrackKeys.has(trackKey);
 
             if (isCurrentlyPlaying) {
                 el.classList.add('is-playing');
+            }
+            if (isAlreadySent) {
+                el.classList.add('is-sent');
             }
 
             const rankHtml = rank !== null
@@ -1728,7 +1876,7 @@
                 </div>
                 <div class="item-actions">
                     ${previewBtnHtml}
-                    ${CHEVRON_SVG}
+                    <span class="action-status">${isAlreadySent ? CHECK_BADGE_HTML : CHEVRON_SVG}</span>
                 </div>
             `;
 
@@ -1741,8 +1889,8 @@
                 });
             }
 
-            // Card tap sends directly to Telegram bot
-            el.addEventListener('click', () => sendToBot(t.trackName, t.artistName));
+            // Card tap sends directly to Telegram bot without closing Mini App
+            el.addEventListener('click', () => sendToBot(t.trackName, t.artistName, t));
             return el;
         }
 
@@ -1774,10 +1922,15 @@
         observer.observe(document.getElementById('loadMoreTrigger'));
 
         // --- Artist Profile Page ---
-        async function openArtistProfile(id, name, img) {
-            haptic('light');
-            hideKeyboard();
-            switchPage('artistPage');
+        async function openArtistProfile(id, name, img, options = {}) {
+            const { pushToStack = true, silentHaptic = false, background = false, restoreScrollY = null } = options;
+            if (!silentHaptic && !background) haptic('light');
+            if (!background) hideKeyboard();
+
+            currentArtist = { id, name, img };
+            if (!background) {
+                switchPage('artistPage', pushToStack, { restoreScrollY });
+            }
 
             document.getElementById('artistName').innerText = name;
             document.getElementById('artistAvatar').src = img;
@@ -1827,16 +1980,23 @@
                     el.addEventListener('click', () => openAlbumPage(a.collectionId, a.collectionName, hqCover, a.artistName, year));
                     albums.appendChild(el);
                 });
+
+                if (restoreScrollY !== null && !background && getActivePageId() === 'artistPage') {
+                    requestAnimationFrame(() => window.scrollTo({ top: restoreScrollY, behavior: 'instant' }));
+                }
             } catch (err) {
                 topTracks.innerHTML = '<p style="text-align:center;color:var(--text-secondary);padding:20px;">Failed to load artist details.</p>';
             }
         }
 
         // --- Album Page ---
-        async function openAlbumPage(id, name, img, artist, year = '') {
-            haptic('light');
+        async function openAlbumPage(id, name, img, artist, year = '', options = {}) {
+            const { pushToStack = true, silentHaptic = false, restoreScrollY = null } = options;
+            if (!silentHaptic) haptic('light');
             hideKeyboard();
-            switchPage('albumPage');
+
+            currentAlbum = { id, name, img, artist, year };
+            switchPage('albumPage', pushToStack, { restoreScrollY });
 
             document.getElementById('albumTitleLarge').innerText = name;
             document.getElementById('albumArtistSubtitle').innerText = artist;
@@ -1866,6 +2026,10 @@
                         showArtist: true
                     }));
                 });
+
+                if (restoreScrollY !== null && getActivePageId() === 'albumPage') {
+                    requestAnimationFrame(() => window.scrollTo({ top: restoreScrollY, behavior: 'instant' }));
+                }
             } catch (err) {
                 tracksList.innerHTML = '<p style="text-align:center;color:var(--text-secondary);padding:20px;">Failed to load tracklist.</p>';
             }
@@ -1932,7 +2096,7 @@
 
         miniSendBtn.addEventListener('click', () => {
             if (!currentPreviewTrack) return;
-            sendToBot(currentPreviewTrack.trackName, currentPreviewTrack.artistName);
+            sendToBot(currentPreviewTrack.trackName, currentPreviewTrack.artistName, currentPreviewTrack);
         });
 
         audio.addEventListener('timeupdate', () => {
@@ -1950,24 +2114,190 @@
         audio.addEventListener('pause', syncPlayingUI);
         audio.addEventListener('play', syncPlayingUI);
 
-        // --- Send Selected Track to Telegram Bot ---
-        function sendToBot(trackName, artistName) {
+        // --- Toast & Sent Badge Sync ---
+        function showToast(message, durationMs = 2200) {
+            const toast = document.getElementById('toastPill');
+            document.getElementById('toastText').innerText = message;
+            toast.classList.add('show');
+            if (toastTimer) clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => {
+                toast.classList.remove('show');
+            }, durationMs);
+        }
+
+        function markTrackSentUI(trackKey, isSent) {
+            if (isSent) {
+                sentTrackKeys.add(trackKey);
+            } else {
+                sentTrackKeys.delete(trackKey);
+            }
+            document.querySelectorAll('.item-card').forEach(card => {
+                if (card.dataset.trackKey === trackKey) {
+                    card.classList.toggle('is-sent', isSent);
+                    const slot = card.querySelector('.action-status');
+                    if (slot) slot.innerHTML = isSent ? CHECK_BADGE_HTML : CHEVRON_SVG;
+                }
+            });
+            saveAppState();
+        }
+
+        // --- Send Selected Track to Telegram Bot (WITHOUT closing Mini App) ---
+        async function sendToBot(trackName, artistName, trackObj = null) {
             haptic('medium');
             const searchQuery = `${artistName} - ${trackName}`;
+            const trackKey = getTrackKey(artistName, trackName);
 
-            const toast = document.getElementById('toastPill');
-            document.getElementById('toastText').innerText = `Sending: ${trackName}`;
-            toast.classList.add('show');
+            saveAppState();
 
+            if (inFlightTracks.has(trackKey)) {
+                showToast(`Already queued: ${trackName}`, 1500);
+                return;
+            }
+
+            const auth = getDownloadAuth();
+            const canUseBackgroundApi = Boolean((auth.user_id && auth.sig) || auth.init_data);
+
+            if (canUseBackgroundApi) {
+                inFlightTracks.add(trackKey);
+                showToast(`Downloading: ${trackName}`, 2600);
+
+                const cover300 = trackObj?.artworkUrl100 ? getArtwork(trackObj.artworkUrl100, 300) : '';
+                const trackPayload = {
+                    query: searchQuery,
+                    artist: artistName,
+                    title: trackName,
+                    official_artist: artistName,
+                    official_title: trackName,
+                    official_album: trackObj?.collectionName || '',
+                    official_cover: cover300,
+                    official_source: 'iTunes',
+                    thumbnail: cover300,
+                    duration: trackObj?.trackTimeMillis ? Math.round(trackObj.trackTimeMillis / 1000) : null,
+                };
+
+                try {
+                    const resp = await fetch('/api/download', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            user_id: auth.user_id,
+                            sig: auth.sig,
+                            init_data: auth.init_data,
+                            track: trackPayload,
+                        }),
+                    });
+
+                    let resData = {};
+                    try { resData = await resp.json(); } catch (_) {}
+
+                    if (resp.ok && resData.ok) {
+                        markTrackSentUI(trackKey, true);
+                        showToast(`Sent to chat: ${trackName}`, 2100);
+                        try { tg?.HapticFeedback?.notificationOccurred?.('success'); } catch (_) {}
+                    } else if (resp.status === 401) {
+                        try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch (_) {}
+                        if (tg) {
+                            showToast(`Sending: ${trackName}`, 1200);
+                            setTimeout(() => tg.sendData(searchQuery), 120);
+                        } else {
+                            showToast('Send /start in bot to refresh session', 2800);
+                        }
+                    } else {
+                        showToast(resData.error || 'Failed to start download', 2600);
+                    }
+                } catch (err) {
+                    showToast('Connection error — please retry', 2600);
+                } finally {
+                    setTimeout(() => inFlightTracks.delete(trackKey), 1500);
+                }
+                return;
+            }
+
+            // Legacy fallback if opened from an old button before sending /start once
+            showToast(`Sending: ${trackName}`, 1600);
             setTimeout(() => {
                 if (tg) {
                     tg.sendData(searchQuery);
-                    tg.close();
-                } else {
-                    setTimeout(() => toast.classList.remove('show'), 1600);
                 }
             }, 140);
         }
+
+        // --- Restore Last Opened Profile / Album / Search on Reopen ---
+        function restoreAppState() {
+            let saved = null;
+            try {
+                saved = JSON.parse(localStorage.getItem(STATE_STORAGE_KEY) || 'null');
+            } catch (_) {
+                return;
+            }
+            if (!saved || typeof saved !== 'object') return;
+
+            isRestoringState = true;
+            try {
+                if (Array.isArray(saved.sentTrackKeys) && (!saved.savedAt || (Date.now() - saved.savedAt) < SENT_TTL_MS)) {
+                    sentTrackKeys = new Set(saved.sentTrackKeys);
+                }
+                if (Array.isArray(saved.searchHistory)) {
+                    searchHistory = saved.searchHistory.filter(Boolean);
+                }
+                if (saved.pageScroll && typeof saved.pageScroll === 'object') {
+                    pageScroll = {
+                        mainPage: Number(saved.pageScroll.mainPage) || 0,
+                        artistPage: Number(saved.pageScroll.artistPage) || 0,
+                        albumPage: Number(saved.pageScroll.albumPage) || 0,
+                    };
+                }
+
+                currentQuery = typeof saved.currentQuery === 'string' ? saved.currentQuery : '';
+                if (currentQuery) {
+                    searchInput.value = currentQuery;
+                    clearBtn.classList.toggle('visible', currentQuery.length > 0);
+                }
+
+                const savedStack = Array.isArray(saved.pageStack) && saved.pageStack.length ? saved.pageStack : ['mainPage'];
+                const targetPage = savedStack[savedStack.length - 1];
+
+                if (targetPage === 'albumPage' && saved.album?.id) {
+                    pageStack = saved.artist?.id ? ['mainPage', 'artistPage', 'albumPage'] : ['mainPage', 'albumPage'];
+                    currentArtist = saved.artist || null;
+                    openAlbumPage(
+                        saved.album.id,
+                        saved.album.name,
+                        saved.album.img,
+                        saved.album.artist,
+                        saved.album.year || '',
+                        { pushToStack: false, silentHaptic: true, restoreScrollY: pageScroll.albumPage }
+                    );
+                    if (saved.artist?.id) {
+                        openArtistProfile(saved.artist.id, saved.artist.name, saved.artist.img, {
+                            pushToStack: false,
+                            silentHaptic: true,
+                            background: true,
+                        });
+                    }
+                    if (currentQuery) {
+                        triggerSearch(false, { silentHaptic: true, background: true });
+                    }
+                } else if (targetPage === 'artistPage' && saved.artist?.id) {
+                    pageStack = ['mainPage', 'artistPage'];
+                    openArtistProfile(saved.artist.id, saved.artist.name, saved.artist.img, {
+                        pushToStack: false,
+                        silentHaptic: true,
+                        restoreScrollY: pageScroll.artistPage,
+                    });
+                    if (currentQuery) {
+                        triggerSearch(false, { silentHaptic: true, background: true });
+                    }
+                } else if (currentQuery) {
+                    pageStack = ['mainPage'];
+                    triggerSearch(false, { silentHaptic: true, restoreScrollY: pageScroll.mainPage });
+                }
+            } finally {
+                isRestoringState = false;
+            }
+        }
+
+        restoreAppState();
     </script>
 </body>
 </html>
