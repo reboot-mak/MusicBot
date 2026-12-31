@@ -29,6 +29,7 @@
             --safe-top: calc(var(--tg-safe-area-inset-top, env(safe-area-inset-top, 0px)) + var(--tg-content-safe-area-inset-top, 0px));
             --safe-bottom: calc(var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)) + var(--tg-content-safe-area-inset-bottom, 0px));
             --locked-vh: 100lvh;
+            --tabbar-height: 64px;
         }
 
         * {
@@ -140,7 +141,7 @@
             position: relative;
             z-index: 2;
             min-height: 100vh;
-            padding-bottom: calc(110px + var(--safe-bottom));
+            padding-bottom: calc(176px + var(--safe-bottom));
         }
 
         .page.active {
@@ -189,6 +190,31 @@
             background: linear-gradient(180deg, #ffffff 25%, rgba(255, 215, 222, 0.82) 100%);
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
+        }
+
+        .header-action-btn {
+            padding: 7px 14px;
+            border-radius: 999px;
+            border: 1px solid var(--glass-border);
+            background: var(--glass-bg);
+            box-shadow: var(--glass-specular);
+            backdrop-filter: blur(20px) saturate(180%);
+            -webkit-backdrop-filter: blur(20px) saturate(180%);
+            color: var(--text-secondary);
+            font-size: 13px;
+            font-weight: 650;
+            cursor: pointer;
+            transition: transform 0.16s, background 0.16s, border-color 0.16s, color 0.16s;
+        }
+
+        .header-action-btn:active {
+            transform: scale(0.92);
+        }
+
+        .header-action-btn.confirming {
+            background: linear-gradient(155deg, rgba(255, 46, 76, 0.42) 0%, rgba(160, 12, 34, 0.58) 100%);
+            border-color: rgba(255, 95, 118, 0.6);
+            color: #fff;
         }
 
         /* Liquid Glass Search Capsule + Back Button */
@@ -346,6 +372,160 @@
             font-weight: 600;
             color: var(--accent-bright);
             opacity: 0.9;
+        }
+
+        /* =========================================
+           LIBRARY STATS & HISTORY CARDS
+           ========================================= */
+        .library-stats-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+            padding: 4px 16px 6px 16px;
+        }
+
+        .stat-pill {
+            padding: 13px 10px;
+            border-radius: 20px;
+            background: var(--glass-bg);
+            border: 1px solid var(--glass-border-subtle);
+            box-shadow: var(--glass-specular), 0 8px 22px rgba(0, 0, 0, 0.32);
+            backdrop-filter: blur(24px) saturate(175%);
+            -webkit-backdrop-filter: blur(24px) saturate(175%);
+            text-align: center;
+        }
+
+        .stat-value {
+            font-size: 22px;
+            font-weight: 800;
+            letter-spacing: -0.03em;
+            color: #fff;
+            margin: 0;
+            line-height: 1.1;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .stat-pill:first-child .stat-value {
+            color: var(--accent-bright);
+        }
+
+        .stat-label {
+            font-size: 11.5px;
+            font-weight: 600;
+            color: var(--text-secondary);
+            margin: 4px 0 0 0;
+            letter-spacing: 0.01em;
+        }
+
+        .history-date-label {
+            font-size: 13px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--text-secondary);
+            margin: 18px 18px 9px 18px;
+        }
+
+        .library-meta-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin-top: 2px;
+            min-width: 0;
+            flex-wrap: nowrap;
+            overflow: hidden;
+        }
+
+        .library-album-text {
+            font-size: 12px;
+            color: var(--text-muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
+
+        .history-status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 7px;
+            border-radius: 999px;
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.01em;
+            flex-shrink: 0;
+        }
+
+        .history-status-pill.sent {
+            background: rgba(255, 35, 68, 0.16);
+            border: 1px solid rgba(255, 95, 118, 0.35);
+            color: #ff7a8f;
+        }
+
+        .history-status-pill.downloading {
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            color: rgba(255, 255, 255, 0.85);
+        }
+
+        .history-status-pill.failed {
+            background: rgba(255, 120, 60, 0.16);
+            border: 1px solid rgba(255, 145, 90, 0.35);
+            color: #ffab80;
+        }
+
+        .history-time {
+            font-size: 11.5px;
+            color: var(--text-muted);
+            font-variant-numeric: tabular-nums;
+            flex-shrink: 0;
+        }
+
+        .remove-history-btn {
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            background: rgba(255, 255, 255, 0.05);
+            color: var(--text-muted);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            padding: 0;
+            font-size: 13px;
+            flex-shrink: 0;
+            transition: transform 0.15s, background 0.15s, color 0.15s;
+        }
+
+        .remove-history-btn:active {
+            transform: scale(0.84);
+            background: rgba(255, 35, 68, 0.28);
+            color: #fff;
+        }
+
+        .primary-glass-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            height: 46px;
+            padding: 0 24px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 120, 140, 0.45);
+            background: linear-gradient(155deg, #ff2e4c 0%, #c80e2b 100%);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.45), 0 10px 26px rgba(220, 18, 50, 0.42);
+            color: #fff;
+            font-size: 15px;
+            font-weight: 700;
+            cursor: pointer;
+            transition: transform 0.16s, filter 0.16s;
+        }
+
+        .primary-glass-btn:active {
+            transform: scale(0.94);
+            filter: brightness(1.1);
         }
 
         /* =========================================
@@ -575,6 +755,9 @@
             box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
             border: 1px solid rgba(255, 255, 255, 0.12);
             background: #1a090d;
+            display: flex;
+            align-items: center;
+            justify-content: center;
         }
 
         .track-cover {
@@ -582,6 +765,12 @@
             height: 100%;
             object-fit: cover;
             display: block;
+        }
+
+        .cover-placeholder {
+            width: 24px;
+            height: 24px;
+            color: rgba(255, 85, 110, 0.55);
         }
 
         /* Equalizer overlay when preview is playing */
@@ -992,7 +1181,7 @@
             position: fixed;
             left: 14px;
             right: 14px;
-            bottom: calc(14px + var(--safe-bottom));
+            bottom: calc(var(--tabbar-height) + 22px + var(--safe-bottom));
             z-index: 200;
             display: flex;
             align-items: center;
@@ -1004,7 +1193,7 @@
             -webkit-backdrop-filter: blur(34px) saturate(210%);
             border: 1px solid rgba(255, 255, 255, 0.2);
             box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.32), 0 16px 40px rgba(0, 0, 0, 0.68), 0 0 28px rgba(255, 35, 68, 0.2);
-            transform: translateY(130%);
+            transform: translateY(150%);
             opacity: 0;
             pointer-events: none;
             transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease;
@@ -1024,6 +1213,7 @@
             object-fit: cover;
             border: 1px solid rgba(255, 255, 255, 0.18);
             flex-shrink: 0;
+            background: #1a090d;
         }
 
         .mini-info {
@@ -1105,6 +1295,122 @@
             background: linear-gradient(90deg, #ff2344, #ff7088);
             box-shadow: 0 0 10px var(--accent);
             transition: width 0.15s linear;
+        }
+
+        /* =========================================
+           APPLE MUSIC LIQUID GLASS BOTTOM TAB BAR
+           ========================================= */
+        .bottom-tabbar-wrap {
+            position: fixed;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            z-index: 220;
+            padding: 0 16px calc(12px + var(--safe-bottom)) 16px;
+            pointer-events: none;
+            background: linear-gradient(180deg, rgba(5, 1, 2, 0) 0%, rgba(5, 1, 2, 0.72) 55%, rgba(5, 1, 2, 0.94) 100%);
+            transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+        }
+
+        body.keyboard-open .bottom-tabbar-wrap,
+        body.keyboard-open .mini-player.visible {
+            transform: translateY(130%);
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .bottom-tabbar {
+            pointer-events: auto;
+            max-width: 420px;
+            height: var(--tabbar-height);
+            margin: 0 auto;
+            padding: 6px;
+            border-radius: 999px;
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+            background: linear-gradient(145deg, rgba(36, 8, 14, 0.76) 0%, rgba(12, 2, 5, 0.86) 100%);
+            backdrop-filter: blur(34px) saturate(215%);
+            -webkit-backdrop-filter: blur(34px) saturate(215%);
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.3), inset 0 -1px 10px rgba(255, 35, 68, 0.1), 0 16px 40px rgba(0, 0, 0, 0.72);
+        }
+
+        .tab-item {
+            position: relative;
+            border: 1px solid transparent;
+            background: transparent;
+            border-radius: 999px;
+            color: rgba(255, 235, 240, 0.56);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 3px;
+            cursor: pointer;
+            padding: 0;
+            font-family: inherit;
+            transition: background 0.25s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.25s ease, color 0.2s ease, transform 0.16s ease, box-shadow 0.25s ease;
+        }
+
+        .tab-item:active {
+            transform: scale(0.94);
+        }
+
+        .tab-item.active {
+            background: linear-gradient(155deg, rgba(255, 45, 76, 0.3) 0%, rgba(175, 12, 38, 0.24) 100%);
+            border-color: rgba(255, 95, 118, 0.42);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.34), 0 4px 18px rgba(255, 35, 68, 0.24);
+            color: #ffffff;
+        }
+
+        .tab-icon-wrap {
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .tab-item svg {
+            width: 22px;
+            height: 22px;
+            transition: color 0.2s ease, filter 0.2s ease;
+        }
+
+        .tab-item.active svg {
+            color: var(--accent-bright);
+            filter: drop-shadow(0 0 8px rgba(255, 35, 68, 0.55));
+        }
+
+        .tab-label {
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.01em;
+            line-height: 1;
+        }
+
+        .tab-count-badge {
+            position: absolute;
+            top: -4px;
+            right: -14px;
+            min-width: 17px;
+            height: 17px;
+            padding: 0 5px;
+            border-radius: 999px;
+            background: linear-gradient(155deg, #ff3352 0%, #c80e2b 100%);
+            border: 1px solid rgba(255, 165, 180, 0.45);
+            box-shadow: 0 2px 8px rgba(255, 35, 68, 0.5);
+            color: #fff;
+            font-size: 10px;
+            font-weight: 800;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .tab-count-badge.visible {
+            display: inline-flex;
         }
 
         /* =========================================
@@ -1201,6 +1507,43 @@
     <div id="toastPill" class="toast-pill">
         <span class="toast-dot"></span>
         <span id="toastText">Sending to bot...</span>
+    </div>
+
+    <!-- ==================== LIBRARY PAGE ==================== -->
+    <div id="libraryPage" class="page">
+        <div class="header">
+            <div class="header-top">
+                <h1 class="app-title">Library</h1>
+                <button type="button" id="clearLibraryBtn" class="header-action-btn" style="display: none;">Clear</button>
+            </div>
+            <div id="librarySearchWrap" class="search-container" style="display: none;">
+                <div class="search-box">
+                    <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="11" cy="11" r="7.5"></circle>
+                        <line x1="20" y1="20" x2="16.4" y2="16.4"></line>
+                    </svg>
+                    <input type="text" id="libraryFilterInput" placeholder="Filter downloaded songs..." autocomplete="off">
+                    <button type="button" id="clearLibraryFilterBtn" class="clear-btn" aria-label="Clear filter">✕</button>
+                </div>
+            </div>
+        </div>
+
+        <div id="libraryStats" class="library-stats-grid" style="display: none;">
+            <div class="stat-pill">
+                <p class="stat-value" id="statTotalDownloads">0</p>
+                <p class="stat-label">Downloads</p>
+            </div>
+            <div class="stat-pill">
+                <p class="stat-value" id="statUniqueSongs">0</p>
+                <p class="stat-label">Songs</p>
+            </div>
+            <div class="stat-pill">
+                <p class="stat-value" id="statUniqueArtists">0</p>
+                <p class="stat-label">Artists</p>
+            </div>
+        </div>
+
+        <div id="libraryContent"></div>
     </div>
 
     <!-- ==================== MAIN SEARCH PAGE ==================== -->
@@ -1330,6 +1673,32 @@
         </div>
     </div>
 
+    <!-- ==================== BOTTOM LIQUID GLASS TAB BAR ==================== -->
+    <nav class="bottom-tabbar-wrap" aria-label="Main navigation">
+        <div class="bottom-tabbar">
+            <button type="button" id="tabSearch" class="tab-item active" onclick="switchTab('mainPage')" aria-label="Search">
+                <span class="tab-icon-wrap">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="11" cy="11" r="7.5"></circle>
+                        <line x1="20" y1="20" x2="16.4" y2="16.4"></line>
+                    </svg>
+                </span>
+                <span class="tab-label">Search</span>
+            </button>
+            <button type="button" id="tabLibrary" class="tab-item" onclick="switchTab('libraryPage')" aria-label="Library">
+                <span class="tab-icon-wrap">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M9 18V5l12-2v13"></path>
+                        <circle cx="6" cy="18" r="3"></circle>
+                        <circle cx="18" cy="16" r="3"></circle>
+                    </svg>
+                    <span id="libraryTabBadge" class="tab-count-badge">0</span>
+                </span>
+                <span class="tab-label">Library</span>
+            </button>
+        </div>
+    </nav>
+
     <audio id="previewAudio" preload="none"></audio>
 
     <script>
@@ -1351,9 +1720,11 @@
             } catch (_) {}
         }
 
-        // --- Persistent Auth (signed user_id from bot button or Telegram initData) ---
+        // --- Persistent Storage Keys ---
         const AUTH_STORAGE_KEY = 'tg_music_miniapp_auth_v1';
         const STATE_STORAGE_KEY = 'tg_music_miniapp_state_v1';
+        const LIBRARY_STORAGE_KEY = 'tg_music_miniapp_library_v1';
+        const MAX_LIBRARY_ITEMS = 500;
         const SENT_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
         (function captureUrlAuth() {
@@ -1477,11 +1848,13 @@
         let currentQuery = '';
         let currentArtist = null; // { id, name, img }
         let currentAlbum = null;  // { id, name, img, artist, year }
-        let pageScroll = { mainPage: 0, artistPage: 0, albumPage: 0 };
+        let pageScroll = { mainPage: 0, libraryPage: 0, artistPage: 0, albumPage: 0 };
         let sentTrackKeys = new Set();
+        let downloadHistory = [];
         let isRestoringState = false;
         const inFlightTracks = new Set();
         let toastTimer = null;
+        let clearConfirmTimer = null;
 
         function getTrackKey(artistName, trackName) {
             return `${String(artistName || '').trim().toLowerCase()}::${String(trackName || '').trim().toLowerCase()}`;
@@ -1489,6 +1862,86 @@
 
         function getActivePageId() {
             return pageStack[pageStack.length - 1] || 'mainPage';
+        }
+
+        // --- Download History (Library) Persistence ---
+        function loadDownloadHistory() {
+            try {
+                const raw = JSON.parse(localStorage.getItem(LIBRARY_STORAGE_KEY) || '[]');
+                if (Array.isArray(raw)) {
+                    downloadHistory = raw.filter(item => item && item.trackName && item.artistName);
+                }
+            } catch (_) {
+                downloadHistory = [];
+            }
+            updateLibraryBadge();
+        }
+
+        function saveDownloadHistory() {
+            try {
+                localStorage.setItem(
+                    LIBRARY_STORAGE_KEY,
+                    JSON.stringify(downloadHistory.slice(0, MAX_LIBRARY_ITEMS))
+                );
+            } catch (_) {}
+            updateLibraryBadge();
+        }
+
+        function updateLibraryBadge() {
+            const badge = document.getElementById('libraryTabBadge');
+            if (!badge) return;
+            const count = downloadHistory.length;
+            if (count > 0) {
+                badge.innerText = count > 99 ? '99+' : String(count);
+                badge.classList.add('visible');
+            } else {
+                badge.classList.remove('visible');
+            }
+        }
+
+        function addDownloadHistoryEntry(trackName, artistName, trackObj = null, status = 'sent') {
+            const uid = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            const entry = {
+                uid,
+                trackId: trackObj?.trackId || null,
+                trackName: String(trackName || ''),
+                artistName: String(artistName || ''),
+                collectionName: trackObj?.collectionName || '',
+                artworkUrl100: trackObj?.artworkUrl100 || '',
+                previewUrl: trackObj?.previewUrl || '',
+                trackTimeMillis: trackObj?.trackTimeMillis || null,
+                trackExplicitness: trackObj?.trackExplicitness || '',
+                artistId: trackObj?.artistId || null,
+                collectionId: trackObj?.collectionId || null,
+                downloadedAt: Date.now(),
+                status,
+            };
+            downloadHistory.unshift(entry);
+            if (downloadHistory.length > MAX_LIBRARY_ITEMS) {
+                downloadHistory = downloadHistory.slice(0, MAX_LIBRARY_ITEMS);
+            }
+            saveDownloadHistory();
+            if (getActivePageId() === 'libraryPage') {
+                renderLibrary();
+            }
+            return uid;
+        }
+
+        function updateDownloadHistoryStatus(uid, status) {
+            const target = downloadHistory.find(item => item.uid === uid);
+            if (!target) return;
+            target.status = status;
+            saveDownloadHistory();
+            if (getActivePageId() === 'libraryPage') {
+                renderLibrary();
+            }
+        }
+
+        function removeDownloadHistoryEntry(uid) {
+            haptic('light');
+            downloadHistory = downloadHistory.filter(item => item.uid !== uid);
+            saveDownloadHistory();
+            renderLibrary();
         }
 
         function saveAppState() {
@@ -1544,6 +1997,7 @@
         const PAUSE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.5" height="15" rx="1.5"/><rect x="13.5" y="4.5" width="4.5" height="15" rx="1.5"/></svg>';
         const CHEVRON_SVG = '<svg class="send-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
         const CHECK_BADGE_HTML = '<span class="sent-badge" aria-label="Sent"><svg viewBox="0 0 24 24" fill="none" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg></span>';
+        const NOTE_PLACEHOLDER_SVG = '<svg class="cover-placeholder" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>';
 
         // --- Utilities ---
         function escapeHtml(str = '') {
@@ -1574,15 +2028,39 @@
             return url.replace('100x100bb', `${size}x${size}bb`);
         }
 
+        function formatDateGroup(ts) {
+            const d = new Date(ts);
+            const now = new Date();
+            const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+            const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+            const diffDays = Math.round((startOfToday - startOfDay) / 86400000);
+            if (diffDays === 0) return 'Today';
+            if (diffDays === 1) return 'Yesterday';
+            return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined });
+        }
+
+        function formatTimeShort(ts) {
+            const d = new Date(ts);
+            return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+        }
+
         // --- Auto-hide Keyboard & Clear Input ---
         const searchInput = document.getElementById('searchInput');
         const clearBtn = document.getElementById('clearBtn');
+        const libraryFilterInput = document.getElementById('libraryFilterInput');
+        const clearLibraryFilterBtn = document.getElementById('clearLibraryFilterBtn');
 
         function hideKeyboard() {
-            if (document.activeElement === searchInput) {
-                searchInput.blur();
+            if (document.activeElement === searchInput || document.activeElement === libraryFilterInput) {
+                document.activeElement.blur();
             }
         }
+
+        [searchInput, libraryFilterInput].forEach(inp => {
+            if (!inp) return;
+            inp.addEventListener('focus', () => document.body.classList.add('keyboard-open'));
+            inp.addEventListener('blur', () => document.body.classList.remove('keyboard-open'));
+        });
 
         let scrollSaveTimer = null;
         window.addEventListener('touchmove', hideKeyboard, { passive: true });
@@ -1608,7 +2086,78 @@
             searchInput.focus();
         });
 
-        // --- Navigation & Telegram BackButton Sync ---
+        libraryFilterInput.addEventListener('input', () => {
+            clearLibraryFilterBtn.classList.toggle('visible', libraryFilterInput.value.length > 0);
+            renderLibrary();
+        });
+
+        clearLibraryFilterBtn.addEventListener('click', () => {
+            haptic('light');
+            libraryFilterInput.value = '';
+            clearLibraryFilterBtn.classList.remove('visible');
+            renderLibrary();
+            libraryFilterInput.focus();
+        });
+
+        // Clear all Library history (two-tap confirm)
+        const clearLibraryBtn = document.getElementById('clearLibraryBtn');
+        clearLibraryBtn.addEventListener('click', () => {
+            haptic('light');
+            if (!clearLibraryBtn.classList.contains('confirming')) {
+                clearLibraryBtn.classList.add('confirming');
+                clearLibraryBtn.innerText = 'Confirm?';
+                if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+                clearConfirmTimer = setTimeout(() => {
+                    clearLibraryBtn.classList.remove('confirming');
+                    clearLibraryBtn.innerText = 'Clear';
+                }, 3000);
+                return;
+            }
+            if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+            clearLibraryBtn.classList.remove('confirming');
+            clearLibraryBtn.innerText = 'Clear';
+            downloadHistory = [];
+            libraryFilterInput.value = '';
+            clearLibraryFilterBtn.classList.remove('visible');
+            saveDownloadHistory();
+            renderLibrary();
+            showToast('Library history cleared', 1800);
+        });
+
+        // --- Bottom Tab Bar & Navigation Sync ---
+        function updateTabBarUI() {
+            const activeId = getActivePageId();
+            const isLibrary = activeId === 'libraryPage';
+            document.getElementById('tabLibrary').classList.toggle('active', isLibrary);
+            document.getElementById('tabSearch').classList.toggle('active', !isLibrary);
+        }
+
+        function switchTab(tabPageId) {
+            haptic('light');
+            hideKeyboard();
+
+            const activeId = getActivePageId();
+            if (activeId === tabPageId) {
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+                return;
+            }
+
+            if (activeId) {
+                pageScroll[activeId] = window.scrollY || 0;
+            }
+
+            if (tabPageId === 'libraryPage') {
+                pageStack = ['libraryPage'];
+                renderLibrary();
+                switchPage('libraryPage', false, { restoreScrollY: pageScroll.libraryPage || 0 });
+            } else {
+                pageStack = ['mainPage'];
+                currentArtist = null;
+                currentAlbum = null;
+                switchPage('mainPage', false, { restoreScrollY: pageScroll.mainPage || 0 });
+            }
+        }
+
         function updateTelegramBackButton() {
             if (!tg?.BackButton) return;
             if (pageStack.length > 1) {
@@ -1636,6 +2185,7 @@
             const targetScroll = restoreScrollY !== null ? restoreScrollY : 0;
             window.scrollTo({ top: targetScroll, behavior: 'instant' });
             updateTelegramBackButton();
+            updateTabBarUI();
             saveAppState();
         }
 
@@ -1674,7 +2224,7 @@
                 currentQuery = '';
                 currentArtist = null;
                 currentAlbum = null;
-                pageScroll = { mainPage: 0, artistPage: 0, albumPage: 0 };
+                pageScroll = { mainPage: 0, libraryPage: pageScroll.libraryPage || 0, artistPage: 0, albumPage: 0 };
                 allTracks = [];
                 currentTrackIndex = 0;
                 searchInput.value = '';
@@ -1693,6 +2243,171 @@
             } else if (tg) {
                 tg.close();
             }
+        }
+
+        // --- Library Rendering ---
+        function renderLibrary() {
+            const content = document.getElementById('libraryContent');
+            const statsWrap = document.getElementById('libraryStats');
+            const filterWrap = document.getElementById('librarySearchWrap');
+            const clearAllBtn = document.getElementById('clearLibraryBtn');
+
+            if (!downloadHistory.length) {
+                statsWrap.style.display = 'none';
+                filterWrap.style.display = 'none';
+                clearAllBtn.style.display = 'none';
+                content.innerHTML = `
+                    <div class="empty-state">
+                        <div class="hero-orb-card">
+                            <div class="music-emblem">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M9 18V5l12-2v13"></path>
+                                    <circle cx="6" cy="18" r="3"></circle>
+                                    <circle cx="18" cy="16" r="3"></circle>
+                                </svg>
+                            </div>
+                            <h2 class="empty-title">Your Library is empty</h2>
+                            <p class="empty-desc">Every song you download will be saved here with full track details, timestamps, and instant re-download.</p>
+                            <button type="button" class="primary-glass-btn" onclick="switchTab('mainPage')">Go to Search</button>
+                        </div>
+                    </div>`;
+                return;
+            }
+
+            // Stats calculation
+            const uniqueSongs = new Set(downloadHistory.map(i => getTrackKey(i.artistName, i.trackName))).size;
+            const uniqueArtists = new Set(downloadHistory.map(i => String(i.artistName || '').trim().toLowerCase())).size;
+
+            document.getElementById('statTotalDownloads').innerText = String(downloadHistory.length);
+            document.getElementById('statUniqueSongs').innerText = String(uniqueSongs);
+            document.getElementById('statUniqueArtists').innerText = String(uniqueArtists);
+
+            statsWrap.style.display = 'grid';
+            filterWrap.style.display = 'flex';
+            clearAllBtn.style.display = 'inline-flex';
+
+            const filterText = (libraryFilterInput.value || '').trim().toLowerCase();
+            const filtered = filterText
+                ? downloadHistory.filter(item =>
+                    String(item.trackName || '').toLowerCase().includes(filterText) ||
+                    String(item.artistName || '').toLowerCase().includes(filterText) ||
+                    String(item.collectionName || '').toLowerCase().includes(filterText)
+                )
+                : downloadHistory;
+
+            content.innerHTML = '';
+
+            if (!filtered.length) {
+                content.innerHTML = `
+                    <div class="empty-state">
+                        <div class="hero-orb-card">
+                            <h2 class="empty-title">No matching tracks</h2>
+                            <p class="empty-desc" style="margin-bottom:0;">No songs in your download history match "${escapeHtml(filterText)}".</p>
+                        </div>
+                    </div>`;
+                return;
+            }
+
+            // Group chronologically by date
+            const groups = new Map();
+            filtered.forEach(item => {
+                const label = formatDateGroup(item.downloadedAt || Date.now());
+                if (!groups.has(label)) groups.set(label, []);
+                groups.get(label).push(item);
+            });
+
+            const fragment = document.createDocumentFragment();
+            groups.forEach((items, dateLabel) => {
+                const header = document.createElement('div');
+                header.className = 'history-date-label';
+                header.innerText = dateLabel;
+                fragment.appendChild(header);
+
+                const list = document.createElement('div');
+                list.className = 'list-container';
+                items.forEach(item => list.appendChild(createLibraryCard(item)));
+                fragment.appendChild(list);
+            });
+
+            content.appendChild(fragment);
+        }
+
+        function createLibraryCard(item) {
+            const el = document.createElement('div');
+            el.className = 'item-card';
+            if (item.trackId) el.dataset.trackId = String(item.trackId);
+            el.dataset.trackKey = getTrackKey(item.artistName, item.trackName);
+
+            const coverUrl = item.artworkUrl100 ? getArtwork(item.artworkUrl100, 200) : '';
+            const isExplicit = item.trackExplicitness === 'explicit';
+            const duration = formatDuration(item.trackTimeMillis);
+            const timeStr = formatTimeShort(item.downloadedAt || Date.now());
+            const isCurrentlyPlaying = currentPreviewTrack && item.trackId && currentPreviewTrack.trackId === item.trackId && !audio.paused;
+
+            if (isCurrentlyPlaying) {
+                el.classList.add('is-playing');
+            }
+
+            const statusKey = item.status === 'downloading' ? 'downloading' : (item.status === 'failed' ? 'failed' : 'sent');
+            const statusText = statusKey === 'downloading' ? 'Downloading' : (statusKey === 'failed' ? 'Failed' : 'Sent');
+
+            const coverInner = coverUrl
+                ? `<img src="${escapeHtml(coverUrl)}" class="track-cover" loading="lazy" alt="">`
+                : NOTE_PLACEHOLDER_SVG;
+
+            const subtitleParts = [escapeHtml(item.artistName)];
+            if (duration) subtitleParts.push(`<span class="duration-tag">${duration}</span>`);
+
+            const previewBtnHtml = item.previewUrl
+                ? `<button type="button" class="preview-btn" aria-label="Preview">${isCurrentlyPlaying ? PAUSE_SVG : PLAY_SVG}</button>`
+                : '';
+
+            el.innerHTML = `
+                <div class="cover-wrap">
+                    ${coverInner}
+                    <div class="playing-overlay">
+                        <span class="eq-bar"></span>
+                        <span class="eq-bar"></span>
+                        <span class="eq-bar"></span>
+                    </div>
+                </div>
+                <div class="item-info">
+                    <div class="title-row">
+                        <p class="item-title">${escapeHtml(item.trackName)}</p>
+                        ${isExplicit ? '<span class="explicit-badge">E</span>' : ''}
+                    </div>
+                    <p class="item-subtitle">${subtitleParts.join(' · ')}</p>
+                    <div class="library-meta-row">
+                        <span class="history-status-pill ${statusKey}">${statusText}</span>
+                        <span class="history-time">${timeStr}</span>
+                        ${item.collectionName ? `<span class="library-album-text">· ${escapeHtml(item.collectionName)}</span>` : ''}
+                    </div>
+                </div>
+                <div class="item-actions">
+                    ${previewBtnHtml}
+                    <button type="button" class="remove-history-btn" aria-label="Remove from library">✕</button>
+                </div>
+            `;
+
+            const previewBtn = el.querySelector('.preview-btn');
+            if (previewBtn && item.previewUrl) {
+                previewBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    togglePreview(item);
+                });
+            }
+
+            const removeBtn = el.querySelector('.remove-history-btn');
+            if (removeBtn) {
+                removeBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    removeDownloadHistoryEntry(item.uid);
+                });
+            }
+
+            // Tap card to re-download the song
+            el.addEventListener('click', () => sendToBot(item.trackName, item.artistName, item));
+            return el;
         }
 
         // --- Quick Search Chips ---
@@ -2045,7 +2760,9 @@
         const miniProgressFill = document.getElementById('miniProgressFill');
 
         function syncPlayingUI() {
-            const activeId = currentPreviewTrack && !audio.paused ? String(currentPreviewTrack.trackId) : null;
+            const activeId = currentPreviewTrack && !audio.paused && currentPreviewTrack.trackId
+                ? String(currentPreviewTrack.trackId)
+                : null;
 
             document.querySelectorAll('.item-card').forEach(card => {
                 const isThis = activeId && card.dataset.trackId === activeId;
@@ -2061,7 +2778,7 @@
             haptic('light');
             if (!track.previewUrl) return;
 
-            if (currentPreviewTrack && currentPreviewTrack.trackId === track.trackId) {
+            if (currentPreviewTrack && currentPreviewTrack.previewUrl === track.previewUrl) {
                 if (audio.paused) {
                     audio.play().catch(() => {});
                 } else {
@@ -2159,6 +2876,7 @@
 
             if (canUseBackgroundApi) {
                 inFlightTracks.add(trackKey);
+                const historyUid = addDownloadHistoryEntry(trackName, artistName, trackObj, 'downloading');
                 showToast(`Downloading: ${trackName}`, 2600);
 
                 const cover300 = trackObj?.artworkUrl100 ? getArtwork(trackObj.artworkUrl100, 300) : '';
@@ -2191,21 +2909,26 @@
                     try { resData = await resp.json(); } catch (_) {}
 
                     if (resp.ok && resData.ok) {
+                        updateDownloadHistoryStatus(historyUid, 'sent');
                         markTrackSentUI(trackKey, true);
                         showToast(`Sent to chat: ${trackName}`, 2100);
                         try { tg?.HapticFeedback?.notificationOccurred?.('success'); } catch (_) {}
                     } else if (resp.status === 401) {
                         try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch (_) {}
                         if (tg) {
+                            updateDownloadHistoryStatus(historyUid, 'sent');
                             showToast(`Sending: ${trackName}`, 1200);
                             setTimeout(() => tg.sendData(searchQuery), 120);
                         } else {
+                            updateDownloadHistoryStatus(historyUid, 'failed');
                             showToast('Send /start in bot to refresh session', 2800);
                         }
                     } else {
+                        updateDownloadHistoryStatus(historyUid, 'failed');
                         showToast(resData.error || 'Failed to start download', 2600);
                     }
                 } catch (err) {
+                    updateDownloadHistoryStatus(historyUid, 'failed');
                     showToast('Connection error — please retry', 2600);
                 } finally {
                     setTimeout(() => inFlightTracks.delete(trackKey), 1500);
@@ -2214,6 +2937,8 @@
             }
 
             // Legacy fallback if opened from an old button before sending /start once
+            addDownloadHistoryEntry(trackName, artistName, trackObj, 'sent');
+            markTrackSentUI(trackKey, true);
             showToast(`Sending: ${trackName}`, 1600);
             setTimeout(() => {
                 if (tg) {
@@ -2222,15 +2947,21 @@
             }, 140);
         }
 
-        // --- Restore Last Opened Profile / Album / Search on Reopen ---
+        // --- Restore Last Opened Tab / Profile / Album / Search on Reopen ---
         function restoreAppState() {
+            loadDownloadHistory();
+
             let saved = null;
             try {
                 saved = JSON.parse(localStorage.getItem(STATE_STORAGE_KEY) || 'null');
             } catch (_) {
+                updateTabBarUI();
                 return;
             }
-            if (!saved || typeof saved !== 'object') return;
+            if (!saved || typeof saved !== 'object') {
+                updateTabBarUI();
+                return;
+            }
 
             isRestoringState = true;
             try {
@@ -2243,6 +2974,7 @@
                 if (saved.pageScroll && typeof saved.pageScroll === 'object') {
                     pageScroll = {
                         mainPage: Number(saved.pageScroll.mainPage) || 0,
+                        libraryPage: Number(saved.pageScroll.libraryPage) || 0,
                         artistPage: Number(saved.pageScroll.artistPage) || 0,
                         albumPage: Number(saved.pageScroll.albumPage) || 0,
                     };
@@ -2256,20 +2988,29 @@
 
                 const savedStack = Array.isArray(saved.pageStack) && saved.pageStack.length ? saved.pageStack : ['mainPage'];
                 const targetPage = savedStack[savedStack.length - 1];
+                const restoredArtist = saved.currentArtist || saved.artist || null;
+                const restoredAlbum = saved.currentAlbum || saved.album || null;
 
-                if (targetPage === 'albumPage' && saved.album?.id) {
-                    pageStack = saved.artist?.id ? ['mainPage', 'artistPage', 'albumPage'] : ['mainPage', 'albumPage'];
-                    currentArtist = saved.artist || null;
+                if (targetPage === 'libraryPage') {
+                    pageStack = ['libraryPage'];
+                    renderLibrary();
+                    switchPage('libraryPage', false, { restoreScrollY: pageScroll.libraryPage });
+                    if (currentQuery) {
+                        triggerSearch(false, { silentHaptic: true, background: true });
+                    }
+                } else if (targetPage === 'albumPage' && restoredAlbum?.id) {
+                    pageStack = restoredArtist?.id ? ['mainPage', 'artistPage', 'albumPage'] : ['mainPage', 'albumPage'];
+                    currentArtist = restoredArtist;
                     openAlbumPage(
-                        saved.album.id,
-                        saved.album.name,
-                        saved.album.img,
-                        saved.album.artist,
-                        saved.album.year || '',
+                        restoredAlbum.id,
+                        restoredAlbum.name,
+                        restoredAlbum.img,
+                        restoredAlbum.artist,
+                        restoredAlbum.year || '',
                         { pushToStack: false, silentHaptic: true, restoreScrollY: pageScroll.albumPage }
                     );
-                    if (saved.artist?.id) {
-                        openArtistProfile(saved.artist.id, saved.artist.name, saved.artist.img, {
+                    if (restoredArtist?.id) {
+                        openArtistProfile(restoredArtist.id, restoredArtist.name, restoredArtist.img, {
                             pushToStack: false,
                             silentHaptic: true,
                             background: true,
@@ -2278,9 +3019,9 @@
                     if (currentQuery) {
                         triggerSearch(false, { silentHaptic: true, background: true });
                     }
-                } else if (targetPage === 'artistPage' && saved.artist?.id) {
+                } else if (targetPage === 'artistPage' && restoredArtist?.id) {
                     pageStack = ['mainPage', 'artistPage'];
-                    openArtistProfile(saved.artist.id, saved.artist.name, saved.artist.img, {
+                    openArtistProfile(restoredArtist.id, restoredArtist.name, restoredArtist.img, {
                         pushToStack: false,
                         silentHaptic: true,
                         restoreScrollY: pageScroll.artistPage,
@@ -2292,6 +3033,7 @@
                     pageStack = ['mainPage'];
                     triggerSearch(false, { silentHaptic: true, restoreScrollY: pageScroll.mainPage });
                 }
+                updateTabBarUI();
             } finally {
                 isRestoringState = false;
             }
